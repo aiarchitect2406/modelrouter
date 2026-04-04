@@ -9,6 +9,14 @@ terraform {
       source  = "hashicorp/google-beta"
       version = "~> 5.0"
     }
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.0"
+    }
+    archive = {
+      source  = "hashicorp/archive"
+      version = "~> 2.0"
+    }
   }
 }
 
@@ -35,6 +43,9 @@ resource "google_project_service" "apis" {
     "networkservices.googleapis.com",
     "iap.googleapis.com",
     "vpcaccess.googleapis.com",
+    "cloudfunctions.googleapis.com",
+    "cloudbuild.googleapis.com",
+    "secretmanager.googleapis.com",
   ])
   service            = each.value
   disable_on_destroy = false
@@ -213,6 +224,23 @@ resource "google_logging_project_sink" "chargeback_to_bq" {
   bigquery_options {
     use_partitioned_tables = true
   }
+}
+
+# ── Admin API (Cloud Function 2nd gen) ────────────────────────────────────────
+# Generates a random API key once and stores it in Secret Manager.
+# The function handles all CRUD for the Firestore identity registry.
+resource "random_password" "admin_api_key" {
+  length  = 40
+  special = false
+}
+
+module "admin_api" {
+  source        = "./modules/admin-api"
+  project_id    = var.project_id
+  region        = var.region
+  admin_api_key = random_password.admin_api_key.result
+
+  depends_on = [google_project_service.apis, module.firestore]
 }
 
 # ── Sync gateway-config.yaml → Firestore identity registry ───────────────────

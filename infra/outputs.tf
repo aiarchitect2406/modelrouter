@@ -24,7 +24,13 @@ output "bigquery_table" {
   value       = "${var.project_id}.${google_bigquery_dataset.gateway_usage.dataset_id}.${google_bigquery_table.usage_events.table_id}"
 }
 
-output "seed_command_example" {
-  description = "Example command to provision an identity in the registry"
-  value       = "python scripts/seed_identities.py --project ${var.project_id} --identity alice@your-domain.com --tenant acme-corp --models 'gemini-2.5-pro,gemini-2.5-flash' --rpm 200 --labels '{\"env\":\"prod\",\"cost_center\":\"CC-001\"}'"
+output "admin_api_url" {
+  description = "Admin API URL — use to manage callers (onboard, configure, disable, delete)"
+  value       = module.admin_api.admin_api_url
+}
+
+output "admin_api_key" {
+  description = "Admin API key — pass as x-admin-api-key header. To retrieve: terraform output -raw admin_api_key"
+  value       = random_password.admin_api_key.result
+  sensitive   = true
 }
