@@ -8,10 +8,6 @@ output "service_ext_url" {
   value       = module.service_ext_run.service_url
 }
 
-output "health_backend_url" {
-  description = "Cloud Run URL of the health-check backend"
-  value       = module.health_backend_run.service_url
-}
 
 output "artifact_registry_url" {
   description = "Artifact Registry URL for pushing Docker images"

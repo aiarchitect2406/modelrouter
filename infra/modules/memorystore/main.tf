@@ -1,6 +1,9 @@
 variable "project_id"     { type = string }
 variable "region"         { type = string }
-variable "memory_size_gb" { type = number; default = 1 }
+variable "memory_size_gb" {
+  type    = number
+  default = 1
+}
 variable "vpc_id"         { type = string }
 variable "subnet_id"      { type = string }
 

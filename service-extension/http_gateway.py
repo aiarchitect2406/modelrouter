@@ -1,0 +1,235 @@
+"""Direct HTTP gateway — for testing and dev without the ALB/ext_proc layer.
+
+This module runs a plain HTTP server that accepts the same three wire formats
+as the full gateway (OpenAI, Anthropic, Vertex AI) and processes them through
+the same business logic: identity lookup, rate limiting, classification, and
+LLM calls.
+
+Callers send x-goog-iap-jwt-assertion with the IAP identity (or a plain email
+when SKIP_IAP_VERIFICATION=true — useful for local and e2e tests).
+
+Usage:
+    python3 http_gateway.py          # port 8080 (or $PORT)
+
+Endpoints:
+    GET  /health                     → 200 {"status":"ok"}
+    POST /v1/chat/completions        → OpenAI ChatCompletion format
+    POST /v1/messages                → Anthropic Messages API format
+    POST /v1/projects/...generateContent → Vertex AI format
+"""
+
+import json
+import logging
+import os
+import sys
+import threading
+
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from identity_registry import IdentityRegistry, verify_iap_jwt
+from rate_limiter import RateLimiter
+from classifier import Classifier
+from llm_client import LLMClient, parse_anthropic_request, parse_vertex_request
+from model_armor_guard import ModelArmorGuard
+from chargeback import ChargebackLogger
+from service_callout import _detect_format   # reuse format detection
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+PROJECT = os.environ.get("VERTEX_PROJECT", "")
+REGION = os.environ.get("VERTEX_REGION", "us-central1")
+
+# ---------------------------------------------------------------------------
+# Singletons (shared with ext_proc server if both run in same process)
+# ---------------------------------------------------------------------------
+
+_registry: IdentityRegistry = None
+_limiter: RateLimiter = None
+_classifier: Classifier = None
+_llm: LLMClient = None
+_chargeback: ChargebackLogger = None
+_armor: ModelArmorGuard = None
+_lock = threading.Lock()
+
+
+def _init_singletons():
+    global _registry, _limiter, _classifier, _llm, _chargeback, _armor
+    with _lock:
+        if _registry is None:
+            _registry = IdentityRegistry()
+            _limiter = RateLimiter.from_env()
+            _classifier = Classifier.from_config()
+            _llm = LLMClient(PROJECT, REGION)
+            _chargeback = ChargebackLogger()
+            _armor = ModelArmorGuard.from_env()
+            logger.info("HTTP gateway singletons initialised (project=%s, region=%s)", PROJECT, REGION)
+
+
+def _json_error(status: int, message: str) -> tuple[int, bytes]:
+    return status, json.dumps({"error": message}).encode()
+
+
+# ---------------------------------------------------------------------------
+# Request handler
+# ---------------------------------------------------------------------------
+
+class GatewayHandler(BaseHTTPRequestHandler):
+    """Handle each HTTP request through the full gateway pipeline."""
+
+    def log_message(self, fmt, *args):  # suppress default access log
+        pass
+
+    def send_response_body(self, status: int, body: bytes, content_type: str = "application/json"):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/health":
+            self.send_response_body(200, b'{"status":"ok"}')
+        else:
+            self.send_response_body(404, b'{"error":"not found"}')
+
+    def do_POST(self):
+        _init_singletons()
+
+        path = self.path.split("?")[0]
+        request_format, path_model = _detect_format(path)
+
+        # Read body
+        content_length = int(self.headers.get("Content-Length", 0))
+        raw_body = self.rfile.read(content_length) if content_length else b""
+
+        # --- Phase 1: Identity / auth ---
+        # In production: IAP injects x-goog-iap-jwt-assertion at the ALB.
+        # In direct/test mode: Cloud Run strips x-goog-* headers, so also
+        # accept x-test-identity as a fallback when SKIP_IAP_VERIFICATION=true.
+        iap_header = (
+            self.headers.get("x-goog-iap-jwt-assertion", "")
+            or (self.headers.get("x-test-identity", "")
+                if os.environ.get("SKIP_IAP_VERIFICATION", "false").lower() == "true"
+                else "")
+        )
+        if not iap_header:
+            status, body = _json_error(401, "Unauthenticated — send x-goog-iap-jwt-assertion header")
+            self.send_response_body(status, body)
+            return
+
+        identity = verify_iap_jwt(iap_header)
+        if not identity:
+            status, body = _json_error(403, "Invalid or expired IAP token")
+            self.send_response_body(status, body)
+            return
+
+        idd = _registry.lookup(identity)
+        if not idd:
+            status, body = _json_error(403, f"Caller {identity!r} is not registered in the gateway")
+            self.send_response_body(status, body)
+            return
+        if not idd.get("enabled", True):
+            status, body = _json_error(403, f"Access for {identity!r} is currently disabled")
+            self.send_response_body(status, body)
+            return
+
+        # --- Phase 2: Parse body ---
+        try:
+            payload = json.loads(raw_body)
+        except (json.JSONDecodeError, ValueError) as exc:
+            status, body = _json_error(400, f"Invalid JSON body: {exc}")
+            self.send_response_body(status, body)
+            return
+
+        if request_format == "anthropic":
+            messages, requested_model, max_tokens = parse_anthropic_request(payload)
+        elif request_format == "vertex":
+            messages, requested_model, max_tokens = parse_vertex_request(payload, path_model)
+        else:
+            messages = payload.get("messages", [])
+            requested_model = payload.get("model")
+            max_tokens = payload.get("max_tokens", 2048)
+
+        if not messages:
+            err = "Request body must contain a non-empty 'contents' array" if request_format == "vertex" \
+                else "Request body must contain a non-empty 'messages' array"
+            self.send_response_body(400, json.dumps({"error": err}).encode())
+            return
+
+        # --- Model permission check ---
+        allowed_models = idd.get("allowed_models", [])
+        if requested_model and allowed_models and requested_model not in allowed_models:
+            status, body = _json_error(403, f"Model '{requested_model}' is not in your allowed models list: {allowed_models}")
+            self.send_response_body(status, body)
+            return
+
+        # --- Rate limit ---
+        rpm_limit = idd.get("rate_limit_rpm", int(os.environ.get("DEFAULT_RPM", "20")))
+        tpm_limit = idd.get("rate_limit_tpm", 0)
+        if not _limiter.check(idd["tenant_id"], rpm_limit, tpm_limit):
+            self.send_response_body(429, json.dumps({"error": "Rate limit exceeded", "retry_after": 60}).encode())
+            return
+
+        # --- Extract prompt ---
+        prompt = ""
+        for msg in reversed(messages):
+            if msg.get("role") in ("user", None):
+                prompt = msg.get("content", "")
+                break
+
+        # --- Model Armor: check prompt ---
+        if _armor:
+            safe, _ = _armor.check_prompt(prompt)
+            if not safe:
+                self.send_response_body(403, b'{"error":"Prompt blocked by content policy"}')
+                return
+
+        # --- Intent classification / model selection ---
+        if requested_model:
+            intent, model_id = "EXPLICIT", requested_model
+        else:
+            target_models = allowed_models if allowed_models else list(_classifier._catalog.keys())
+            intent, model_id = _classifier.classify(prompt, target_models)
+
+        # --- LLM call ---
+        try:
+            response = _llm.call(model_id, messages, max_tokens)
+        except Exception as exc:
+            logger.error("LLM call failed for model=%s: %s", model_id, exc)
+            self.send_response_body(502, json.dumps({"error": f"LLM backend error: {exc}"}).encode())
+            return
+
+        # --- Model Armor: check response ---
+        response_text = response.text
+        if _armor:
+            safe, _ = _armor.check_response(response_text)
+            if not safe:
+                response_text = "[Response blocked by content policy]"
+
+        # --- Chargeback log ---
+        _chargeback.log(
+            tenant_id=idd["tenant_id"],
+            identity=idd.get("identity", "unknown"),
+            model=model_id,
+            intent=intent,
+            usage=response.usage_metadata,
+            custom_labels=idd.get("custom_labels", {}),
+        )
+
+        # --- Serialize response ---
+        if request_format == "anthropic":
+            body_bytes = _llm.to_anthropic_format(response, model_id, override_text=response_text)
+        elif request_format == "vertex":
+            body_bytes = _llm.to_vertex_format(response, model_id, override_text=response_text)
+        else:
+            body_bytes = _llm.to_openai_format(response, model_id, override_text=response_text)
+
+        self.send_response_body(200, body_bytes)
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "8080"))
+    server = HTTPServer(("0.0.0.0", port), GatewayHandler)
+    logger.info("Starting AI Gateway HTTP server on port %d (project=%s, region=%s)", port, PROJECT, REGION)
+    server.serve_forever()

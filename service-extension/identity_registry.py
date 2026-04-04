@@ -72,6 +72,10 @@ def verify_iap_jwt(iap_jwt: str) -> Optional[str]:
         email string (e.g. "user@company.com" or "svc@project.iam.gserviceaccount.com"),
         or None if the JWT is invalid/expired.
     """
+    # SKIP_IAP_VERIFICATION=true: for dev/test only — accept email directly in header
+    if os.environ.get("SKIP_IAP_VERIFICATION", "false").lower() == "true":
+        logger.warning("SKIP_IAP_VERIFICATION=true — accepting unverified identity: %s", iap_jwt)
+        return iap_jwt  # header value is the caller email in test mode
     try:
         import json
         import jwt as pyjwt

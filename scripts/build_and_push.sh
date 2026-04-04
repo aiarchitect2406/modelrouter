@@ -1,11 +1,13 @@
 #!/bin/bash
-# Build and push AI Gateway Docker images to Artifact Registry.
+# Build and push AI Gateway Docker image to Artifact Registry.
+# The service extension is the only image — it handles both the ALB
+# health check (GET /health) and the gRPC ext_proc callout.
 #
 # Usage:
 #   ./scripts/build_and_push.sh <PROJECT_ID> [REGION]
 #
 # Example:
-#   ./scripts/build_and_push.sh my-isv-gcp-project us-central1
+#   ./scripts/build_and_push.sh my-gcp-project us-central1
 
 set -euo pipefail
 
@@ -27,15 +29,6 @@ docker build \
     ./service-extension
 docker push "${REGISTRY}/service-extension:latest"
 echo "✓ service-extension pushed"
-
-# Build and push Health Backend
-echo ">>> Building health-backend..."
-docker build \
-    --platform linux/amd64 \
-    -t "${REGISTRY}/health-backend:latest" \
-    ./health-backend
-docker push "${REGISTRY}/health-backend:latest"
-echo "✓ health-backend pushed"
 
 echo ""
 echo "Done. Now deploy with:"

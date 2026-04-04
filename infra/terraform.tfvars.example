@@ -5,7 +5,6 @@
 project_id            = "my-gcp-project"
 region                = "us-central1"
 service_ext_image     = "us-central1-docker.pkg.dev/my-gcp-project/ai-gateway/service-extension:latest"
-health_backend_image  = "us-central1-docker.pkg.dev/my-gcp-project/ai-gateway/health-backend:latest"
 
 # ── IAP (Identity-Aware Proxy) ────────────────────────────────────────────────
 # IAP authenticates all callers at the internal ALB.

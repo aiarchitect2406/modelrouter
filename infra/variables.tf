@@ -87,12 +87,7 @@ variable "region" {
 # ── Container images ───────────────────────────────────────────────────────────
 variable "service_ext_image" {
   type        = string
-  description = "Docker image for the Service Extension Cloud Run service"
-}
-
-variable "health_backend_image" {
-  type        = string
-  description = "Docker image for the health-check backend Cloud Run service"
+  description = "Docker image for the Service Extension Cloud Run service (serves both ext_proc gRPC and GET /health)"
 }
 
 # ── Gateway configuration ──────────────────────────────────────────────────────
@@ -124,4 +119,16 @@ variable "extension_timeout_seconds" {
   type        = number
   default     = 15
   description = "Maximum time for the callout to complete (classification + LLM call)"
+}
+
+variable "skip_iap_verification" {
+  type        = bool
+  default     = false
+  description = "Dev/test only: accept email directly in x-goog-iap-jwt-assertion header, skip JWT crypto. NEVER use in production."
+}
+
+variable "direct_http_mode" {
+  type        = bool
+  default     = false
+  description = "Dev/test only: run service extension as plain HTTP server (GATEWAY_MODE=http) with public ingress, bypassing the ALB/ext_proc layer. NEVER use in production."
 }

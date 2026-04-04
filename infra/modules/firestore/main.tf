@@ -6,6 +6,12 @@ resource "google_firestore_database" "default" {
   name        = "(default)"
   location_id = var.region
   type        = "FIRESTORE_NATIVE"
+
+  lifecycle {
+    # Ignore location_id changes — Firestore DB location cannot be changed after creation.
+    # If the existing DB is in a different region, Terraform will not try to recreate it.
+    ignore_changes = [location_id]
+  }
 }
 
 # Index for identity lookups in the identities collection

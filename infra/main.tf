@@ -100,11 +100,12 @@ module "service_ext_run" {
   service_name = "ai-gateway-service-ext"
   image        = var.service_ext_image
   connector_id = local.connector
-  ingress      = "internal-and-cloud-load-balancing"
+  ingress      = var.direct_http_mode ? "all" : "internal-and-cloud-load-balancing"
 
   env_vars = merge(
     {
       VERTEX_PROJECT              = var.project_id
+      GATEWAY_MODE                = var.direct_http_mode ? "http" : "grpc"
       VERTEX_REGION               = var.region
       RATE_LIMITER_BACKEND        = var.enable_redis ? "redis" : "firestore"
       DEFAULT_RPM                 = tostring(var.default_rate_limit_rpm)
@@ -114,6 +115,7 @@ module "service_ext_run" {
       ENABLE_MODEL_ARMOR          = tostring(var.enable_model_armor)
       MODEL_ARMOR_TEMPLATE_ID     = var.model_armor_template_id
       IDENTITY_AUTO_PROVISION     = tostring(var.identity_auto_provision)
+      SKIP_IAP_VERIFICATION       = tostring(var.skip_iap_verification)
     },
     var.enable_redis ? {
       REDIS_HOST = module.memorystore[0].redis_host
@@ -124,25 +126,10 @@ module "service_ext_run" {
   depends_on = [google_project_service.apis, module.firestore]
 }
 
-# ── Cloud Run: Health-check backend ────────────────────────────────────────────
-# The internal ALB requires a configured backend service. This minimal FastAPI app
-# serves that purpose — it only receives ALB health probes. All real AI traffic
-# is intercepted by the Service Extension and returned via ImmediateResponse.
-module "health_backend_run" {
-  source = "./modules/cloud-run"
-
-  project_id   = var.project_id
-  region       = var.region
-  service_name = "ai-gateway-health-backend"
-  image        = var.health_backend_image
-  connector_id = local.connector
-  ingress      = "internal-and-cloud-load-balancing"
-  env_vars     = {}
-
-  depends_on = [google_project_service.apis]
-}
-
 # ── Internal Application Load Balancer with IAP ────────────────────────────────
+# The service extension serves both roles: the ALB default backend (GET /health)
+# and the Traffic Extension callout (all AI traffic via gRPC ext_proc).
+# This eliminates the separate health-backend service — one image, one service.
 module "load_balancer" {
   source = "./modules/load-balancer"
 
@@ -150,11 +137,11 @@ module "load_balancer" {
   region                  = var.region
   vpc_id                  = local.vpc_id
   subnet_id               = local.subnet_id
-  health_backend_run_url  = module.health_backend_run.service_url
+  service_ext_svc_name    = "ai-gateway-service-ext"
   iap_oauth_client_id     = var.iap_oauth_client_id
   iap_oauth_client_secret = var.iap_oauth_client_secret
 
-  depends_on = [module.health_backend_run, module.vpc]
+  depends_on = [module.service_ext_run, module.vpc]
 }
 
 # ── Service Extension (Traffic Extension on internal ALB) ──────────────────────
@@ -164,8 +151,10 @@ module "service_extension" {
   project_id                = var.project_id
   region                    = var.region
   callout_service_url       = module.service_ext_run.service_url
+  callout_svc_name          = "ai-gateway-service-ext"
   extension_timeout_seconds = var.extension_timeout_seconds
   backend_service_id        = module.load_balancer.backend_service_id
+  forwarding_rule_id        = module.load_balancer.forwarding_rule_id
 
   depends_on = [module.load_balancer, module.service_ext_run]
 }

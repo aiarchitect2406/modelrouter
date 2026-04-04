@@ -2,11 +2,26 @@ variable "project_id"   { type = string }
 variable "region"       { type = string }
 variable "service_name" { type = string }
 variable "image"        { type = string }
-variable "connector_id" { type = string; default = "" }
-variable "ingress"      { type = string; default = "internal-and-cloud-load-balancing" }
-variable "env_vars"     { type = map(string); default = {} }
-variable "min_instances" { type = number; default = 1 }
-variable "max_instances" { type = number; default = 100 }
+variable "connector_id" {
+  type    = string
+  default = ""
+}
+variable "ingress" {
+  type    = string
+  default = "internal-and-cloud-load-balancing"
+}
+variable "env_vars" {
+  type    = map(string)
+  default = {}
+}
+variable "min_instances" {
+  type    = number
+  default = 1
+}
+variable "max_instances" {
+  type    = number
+  default = 100
+}
 
 resource "google_cloud_run_v2_service" "service" {
   project  = var.project_id
@@ -47,23 +62,18 @@ resource "google_cloud_run_v2_service" "service" {
       }
 
       startup_probe {
-        http_get { path = "/health" }
+        tcp_socket { port = 8080 }
         initial_delay_seconds = 10
         period_seconds        = 5
-        failure_threshold     = 3
+        failure_threshold     = 6
       }
     }
   }
 }
 
-# Allow the ALB / Service Extension to invoke Cloud Run (unauthenticated at network level;
-# IAP enforces identity at the ALB)
-resource "google_cloud_run_v2_service_iam_member" "alb_invoker" {
-  project  = var.project_id
-  location = var.region
-  name     = google_cloud_run_v2_service.service.name
-  role     = "roles/run.invoker"
-  member   = "allUsers"
-}
+# Note: allUsers IAM binding is blocked by org policy.
+# The Cloud Run service is internal-only (INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER).
+# The internal ALB backend (serverless NEG) can reach it without explicit IAM
+# when traffic originates from internal GCP services.
 
 output "service_url" { value = google_cloud_run_v2_service.service.uri }

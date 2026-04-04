@@ -1,7 +1,13 @@
 variable "project_id"         { type = string }
 variable "region"             { type = string }
-variable "proxy_subnet_cidr"  { type = string; default = "10.100.0.0/24" }
-variable "vpc_connector_cidr" { type = string; default = "10.8.0.0/28" }
+variable "proxy_subnet_cidr" {
+  type    = string
+  default = "10.100.0.0/24"
+}
+variable "vpc_connector_cidr" {
+  type    = string
+  default = "10.8.0.0/28"
+}
 
 resource "google_compute_network" "vpc" {
   name                    = "ai-gateway-vpc"
@@ -34,6 +40,10 @@ resource "google_vpc_access_connector" "connector" {
   ip_cidr_range = var.vpc_connector_cidr
   min_instances = 2
   max_instances = 10
+
+  lifecycle {
+    ignore_changes = [min_throughput, max_throughput, network]
+  }
 }
 
 # Allow ALB health check probes from Google front-ends

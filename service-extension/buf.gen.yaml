@@ -1,7 +1,10 @@
+# buf.gen.yaml - matches service-extensions-samples upstream
 version: v1
+managed:
+  enabled: true
 plugins:
-  - plugin: python
+  - plugin: buf.build/grpc/python:v1.62.1
     out: protodef
-  - plugin: grpc-python
+  # dependencies
+  - plugin: buf.build/protocolbuffers/python:v26.1
     out: protodef
-    opt: grpc_tools

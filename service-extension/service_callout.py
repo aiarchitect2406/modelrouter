@@ -344,4 +344,11 @@ class AIGatewayCallout(CalloutServer):
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8080"))
     logger.info("Starting AI Gateway Service Extension on port %d", port)
-    AIGatewayCallout.run(port=port)
+    # CalloutServer.plaintext_address is a (host, port) tuple for gRPC/H2 plaintext
+    # disable_tls=True and combined_health_check=True to avoid needing SSL certs
+    server = AIGatewayCallout(
+        plaintext_address=("0.0.0.0", port),
+        disable_tls=True,
+        combined_health_check=True,
+    )
+    server.run()
