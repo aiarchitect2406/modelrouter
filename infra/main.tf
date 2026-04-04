@@ -215,6 +215,22 @@ resource "google_logging_project_sink" "chargeback_to_bq" {
   }
 }
 
+# ── Sync gateway-config.yaml → Firestore identity registry ───────────────────
+# Fires automatically when gateway-config.yaml changes (tracked by file hash).
+# Runs apply_config.py which upserts all callers defined in the YAML file.
+# To apply without a full terraform apply: python scripts/apply_config.py --project PROJECT_ID
+resource "null_resource" "sync_gateway_config" {
+  triggers = {
+    config_hash = fileexists("${path.root}/../gateway-config.yaml") ? filesha256("${path.root}/../gateway-config.yaml") : "none"
+  }
+
+  provisioner "local-exec" {
+    command = "python ${path.root}/../scripts/apply_config.py --project ${var.project_id}"
+  }
+
+  depends_on = [module.firestore]
+}
+
 # ── Log-based metrics ──────────────────────────────────────────────────────────
 resource "google_logging_metric" "request_count" {
   name   = "ai_gateway/request_count"

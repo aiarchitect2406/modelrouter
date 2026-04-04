@@ -177,28 +177,62 @@ This gives you the data to bill your customers for their AI usage, or to do inte
 
 ---
 
-## Onboarding a new caller
+## Managing callers
 
-When a new internal team or customer app needs access, you run one command:
+All caller access is configured in **`gateway-config.yaml`** at the repo root — a single file that defines every caller, their allowed models, rate limits, and billing labels. Edit the file and apply:
 
-```bash
-python scripts/seed_identities.py \
-    --project YOUR_PROJECT_ID \
-    --identity app@customer-project.iam.gserviceaccount.com \
-    --tenant customer-acme \
-    --models "gemini-2.5-pro,gemini-2.5-flash,claude-sonnet-4-6" \
-    --rpm 200 \
-    --tpm 1000000 \
-    --labels '{"customer_id":"acme","env":"prod","cost_center":"CC-001"}'
+```yaml
+# gateway-config.yaml
+
+defaults:
+  rate_limit_rpm: 20
+  rate_limit_tpm: 100000
+  allowed_models:
+    - gemini-2.5-flash
+
+callers:
+  - identity: search-app@my-project.iam.gserviceaccount.com
+    tenant: platform-team
+    display_name: "Search App"
+    allowed_models: [gemini-2.5-pro, gemini-2.5-flash, claude-sonnet-4-6]
+    rate_limit_rpm: 200
+    rate_limit_tpm: 1000000
+    labels:
+      env: production
+      team: search
+      cost_center: CC-001
+
+  - identity: app@customer-project.iam.gserviceaccount.com
+    tenant: customer-acme
+    display_name: "Acme Corp — Production"
+    allowed_models: [gemini-2.5-pro, gemini-2.5-flash]
+    rate_limit_rpm: 100
+    rate_limit_tpm: 500000
+    labels:
+      customer_id: acme-corp
+      cost_center: CUST-ACME-001
 ```
 
-The caller can make requests immediately. No gateway restart, no deployment, no code change.
+**Apply the config:**
 
-**To disable a caller** — set `enabled = false` in their Firestore document. Takes effect on the next request (no cache for disabled status).
+```bash
+# Preview what will change
+python scripts/apply_config.py --project YOUR_PROJECT_ID --dry-run
 
-**To adjust limits or model access** — update their Firestore document directly or re-run `seed_identities.py`. Changes take effect within 60 seconds.
+# Apply — upserts all callers to Firestore
+python scripts/apply_config.py --project YOUR_PROJECT_ID
 
-**Auto-provisioning** — set `identity_auto_provision = true` in Terraform to give any IAP-authenticated caller default limits automatically on their first request. Useful for internal developer platforms where you want frictionless onboarding and can tune limits later.
+# Also remove callers no longer in the file
+python scripts/apply_config.py --project YOUR_PROJECT_ID --prune
+```
+
+Or just run `terraform apply` — it detects changes to `gateway-config.yaml` and syncs automatically.
+
+Changes take effect within 60 seconds (identity cache TTL). No gateway restart needed.
+
+**To disable a caller** — set `enabled: false` in their entry and apply. Takes effect immediately (disabled status bypasses the cache).
+
+**Auto-provisioning** — set `identity_auto_provision = true` in `terraform.tfvars` to give any IAP-authenticated caller default limits on first request, without pre-registering them. Useful for open internal developer platforms.
 
 ---
 

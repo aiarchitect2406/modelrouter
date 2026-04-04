@@ -1,0 +1,121 @@
+# ============================================================
+# AI Gateway — Platform Configuration
+# ============================================================
+# This file is the single source of truth for who can use the
+# gateway and under what policies.
+#
+# To apply changes:
+#   python scripts/apply_config.py --project YOUR_PROJECT_ID
+#
+# Or just run terraform apply — it detects changes to this
+# file and syncs automatically.
+#
+# Fields marked (required) must be set.
+# Fields marked (optional) fall back to the defaults section.
+# ============================================================
+
+
+# ── Global defaults ──────────────────────────────────────────────────────────
+# Applied to any caller that omits the field.
+# Also used for auto-provisioned callers when identity_auto_provision = true.
+
+defaults:
+  rate_limit_rpm: 20
+  rate_limit_tpm: 100000
+  allowed_models:
+    - gemini-2.5-flash
+
+
+# ── Callers ──────────────────────────────────────────────────────────────────
+# Each entry maps to one document in Firestore (collection: identities).
+# identity = the IAP email — this is the document key.
+#
+# identity types:
+#   Service account:  my-app@my-project.iam.gserviceaccount.com
+#   Google user:      alice@your-company.com
+#   Federated (Okta / Entra): alice@your-okta-domain.com
+#
+# Run with --prune to remove callers no longer listed here.
+
+callers:
+
+  # ── Example: internal AI app (service account) ──────────────────────────
+  - identity: search-app@YOUR_PROJECT.iam.gserviceaccount.com  # (required)
+    tenant: platform-team                                        # (required) billing group
+    display_name: "Search & Recommendations App"                 # (optional) your reference
+    enabled: true                                                # (optional) default: true
+
+    allowed_models:                                              # (optional) default from above
+      - gemini-2.5-pro
+      - gemini-2.5-flash
+      - claude-sonnet-4-6
+
+    rate_limit_rpm: 200                                          # (optional) default from above
+    rate_limit_tpm: 1000000
+
+    labels:                                                      # (optional) appear in every log entry
+      env: production
+      team: search
+      cost_center: CC-001
+
+  # ── Example: agentic workflow (service account) ──────────────────────────
+  - identity: agent-workflow@YOUR_PROJECT.iam.gserviceaccount.com
+    tenant: platform-team
+    display_name: "Nightly Report Agent"
+    enabled: true
+
+    allowed_models:
+      - gemini-2.5-flash          # agents rarely need the most capable model
+
+    rate_limit_rpm: 50
+    rate_limit_tpm: 500000
+
+    labels:
+      env: production
+      team: data
+      cost_center: CC-002
+
+  # ── Example: SaaS customer app (their service account in their project) ──
+  - identity: gateway-client@customer-gcp-project.iam.gserviceaccount.com
+    tenant: customer-acme                                        # one tenant per customer
+    display_name: "Acme Corp — Production"
+    enabled: true
+
+    allowed_models:
+      - gemini-2.5-pro
+      - gemini-2.5-flash
+
+    rate_limit_rpm: 100
+    rate_limit_tpm: 500000
+
+    labels:
+      customer_id: acme-corp
+      env: production
+      cost_center: CUST-ACME-001  # shows up in BigQuery billing queries
+
+  # ── Example: developer / internal user ───────────────────────────────────
+  - identity: alice@your-company.com
+    tenant: platform-team
+    display_name: "Alice (Platform Engineer)"
+    enabled: true
+
+    allowed_models:
+      - gemini-2.5-flash           # keep developer access to cheaper models
+
+    rate_limit_rpm: 30
+    rate_limit_tpm: 100000
+
+    labels:
+      env: dev
+      team: platform
+
+  # ── Example: disabled caller (blocks immediately, no cache) ──────────────
+  # - identity: old-app@YOUR_PROJECT.iam.gserviceaccount.com
+  #   tenant: legacy
+  #   display_name: "Decommissioned App"
+  #   enabled: false
+  #   allowed_models: []
+  #   rate_limit_rpm: 0
+  #   rate_limit_tpm: 0
+  #   labels:
+  #     env: deprecated
