@@ -82,12 +82,16 @@ class _FirestoreRateLimiter(RateLimiter):
 
     def check(self, tenant_id: str, rpm_limit: int, tpm_limit: int,
                tokens: int = 0) -> bool:
-        rpm_ok = self._check_counter(f"{tenant_id}_rpm", rpm_limit, 60, 1)
-        if not rpm_ok:
-            return False
-        if tokens > 0 and tpm_limit > 0:
-            return self._check_counter(f"{tenant_id}_tpm", tpm_limit, 60, tokens)
-        return True
+        try:
+            rpm_ok = self._check_counter(f"{tenant_id}_rpm", rpm_limit, 60, 1)
+            if not rpm_ok:
+                return False
+            if tokens > 0 and tpm_limit > 0:
+                return self._check_counter(f"{tenant_id}_tpm", tpm_limit, 60, tokens)
+            return True
+        except Exception as exc:
+            logger.error("Rate limit check failed for %s: %s", tenant_id, exc)
+            return True  # fail-open: prefer availability over strict limiting
 
 
 # ---------------------------------------------------------------------------

@@ -34,23 +34,23 @@ def _make_valid_jwt_payload():
 
 
 def test_verify_iap_jwt_returns_email_on_valid_token():
-    """Valid signed JWT should return the email claim."""
+    """Valid decode path should return the email claim from JWT payload.
+
+    jwt (PyJWT) is imported lazily inside verify_iap_jwt(), so we patch at
+    the package level (jwt.decode, jwt.get_unverified_header) and mock the
+    JWKS fetch to control key lookup.
+    """
+    payload = _make_valid_jwt_payload()
     with patch("identity_registry._fetch_iap_jwks") as mock_jwks, \
-         patch("identity_registry.pyjwt") as mock_pyjwt:
-        # This is a structural test — the real JWT crypto is tested in integration.
-        # We just verify that a valid decode path returns the email.
-        mock_pyjwt = MagicMock()
-        payload = _make_valid_jwt_payload()
-        with patch("identity_registry.jwt") as jwt_mod:
-            jwt_mod.get_unverified_header.return_value = {"kid": "key1", "alg": "RS256"}
-            jwt_mod.decode.return_value = payload
-            mock_jwks.return_value = {"keys": [{"kid": "key1", "kty": "RSA"}]}
-            with patch("identity_registry.RSAAlgorithm") as rsa:
-                rsa.from_jwk.return_value = MagicMock()
-                result = verify_iap_jwt("fake.jwt.token")
-        # Can't fully test without real crypto; just ensure it doesn't raise
-        # Real validation is covered by integration tests with a real IAP setup.
-        assert result is None or isinstance(result, str)
+         patch("jwt.get_unverified_header") as mock_header, \
+         patch("jwt.decode") as mock_decode:
+        from jwt.algorithms import RSAAlgorithm
+        mock_jwks.return_value = {"keys": [{"kid": "key1", "kty": "RSA", "n": "x", "e": "y"}]}
+        mock_header.return_value = {"kid": "key1", "alg": "RS256"}
+        mock_decode.return_value = payload
+        with patch.object(RSAAlgorithm, "from_jwk", return_value=MagicMock()):
+            result = verify_iap_jwt("fake.jwt.token")
+    assert result == "alice@acme-corp.com"
 
 
 def test_verify_iap_jwt_returns_none_on_exception():

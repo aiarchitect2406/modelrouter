@@ -82,9 +82,8 @@ def test_redis_allows_request_under_limit():
     except ImportError:
         pytest.skip("fakeredis not installed")
 
-    with patch("rate_limiter.redis") as mock_redis_mod:
-        fake_client = fakeredis.FakeRedis()
-        mock_redis_mod.Redis.return_value = fake_client
+    # redis is imported lazily inside from_env(); patch at the package level.
+    with patch("redis.Redis", return_value=fakeredis.FakeRedis()):
         from rate_limiter import _RedisRateLimiter
         limiter = _RedisRateLimiter.from_env()
 
@@ -99,9 +98,7 @@ def test_redis_blocks_request_over_limit():
     except ImportError:
         pytest.skip("fakeredis not installed")
 
-    with patch("rate_limiter.redis") as mock_redis_mod:
-        fake_client = fakeredis.FakeRedis()
-        mock_redis_mod.Redis.return_value = fake_client
+    with patch("redis.Redis", return_value=fakeredis.FakeRedis()):
         from rate_limiter import _RedisRateLimiter
         limiter = _RedisRateLimiter.from_env()
 

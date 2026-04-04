@@ -33,8 +33,10 @@ def test_from_env_returns_guard_when_enabled(monkeypatch):
     monkeypatch.setenv("VERTEX_REGION", "us-central1")
     monkeypatch.setenv("MODEL_ARMOR_TEMPLATE_ID", "ai-gateway-default")
 
-    with patch("model_armor_guard.ModelArmorClient"), \
-         patch("model_armor_guard.ClientOptions"):
+    # ModelArmorClient and ClientOptions are lazy-imported inside __init__,
+    # so patch at their actual package location (stubbed by conftest).
+    with patch("google.cloud.modelarmor_v1.ModelArmorClient"), \
+         patch("google.api_core.client_options.ClientOptions"):
         from model_armor_guard import ModelArmorGuard
         guard = ModelArmorGuard.from_env()
     assert guard is not None
@@ -57,12 +59,14 @@ def test_from_env_returns_none_when_template_id_missing(monkeypatch):
 
 def _make_guard():
     """Build a ModelArmorGuard with a mocked ModelArmorClient."""
-    with patch("model_armor_guard.ModelArmorClient") as mock_cls, \
-         patch("model_armor_guard.ClientOptions"):
+    # ModelArmorClient and ClientOptions are lazy-imported inside __init__,
+    # so we patch at the actual package location then override _client directly.
+    with patch("google.cloud.modelarmor_v1.ModelArmorClient"), \
+         patch("google.api_core.client_options.ClientOptions"):
         from model_armor_guard import ModelArmorGuard
         guard = ModelArmorGuard("proj", "us-central1", "tmpl-001")
-        guard._client = MagicMock()
-        return guard
+    guard._client = MagicMock()
+    return guard
 
 
 def _make_sanitize_response(matched: bool):
