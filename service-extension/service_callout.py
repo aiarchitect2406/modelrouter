@@ -3,43 +3,54 @@
 HOW THIS IS CALLED
 ──────────────────
 Upstream AI apps and agentic workflows call the internal Application Load
-Balancer's HTTPS endpoint using the OpenAI ChatCompletion format:
+Balancer's HTTPS endpoint. Three wire formats are supported so existing client
+SDKs work without code changes:
 
-    POST https://<INTERNAL_ALB_IP>/v1/chat/completions
-    x-goog-iap-jwt-assertion: <IAP token>
-    Content-Type: application/json
-
+  OpenAI ChatCompletion (default):
+    POST https://<GATEWAY_IP>/v1/chat/completions
     {"messages": [{"role": "user", "content": "Write a Python quicksort"}]}
 
-The ALB intercepts every request and makes a gRPC callout to this service
-using the Envoy External Processor (ext_proc) protocol. This service processes
+  Anthropic Messages API (Anthropic Python SDK):
+    POST https://<GATEWAY_IP>/v1/messages
+    {"model": "claude-sonnet-4-6", "messages": [...], "max_tokens": 1024}
+
+  Vertex AI generateContent (Vertex AI Python SDK / google-genai):
+    POST https://<GATEWAY_IP>/v1/projects/{project}/locations/{region}/
+         publishers/google/models/{model}:generateContent
+    {"contents": [{"role": "user", "parts": [{"text": "..."}]}]}
+
+The ALB intercepts every request and makes a gRPC callout to this service using
+the Envoy External Processor (ext_proc) protocol. This service processes
 headers/body and returns an ImmediateResponse — the ALB forwards that response
 directly back to the caller. Callers never interact with this gRPC service.
 
 REQUEST PIPELINE
 ────────────────
   on_request_headers:
-    1. Verify IAP JWT (x-goog-iap-jwt-assertion)
+    1. Detect request format from :path (openai / anthropic / vertex)
+    2. Verify IAP JWT (x-goog-iap-jwt-assertion)
        Works for human callers AND machine-to-machine service accounts —
        IAP always provides an email claim in the JWT regardless of caller type.
-    2. Lookup caller identity in Firestore registry
+    3. Lookup caller identity in Firestore registry
        Auto-provision with defaults if IDENTITY_AUTO_PROVISION=true
-    3. Inject tenant context headers (x-ai-gateway-tenant-id, x-ai-gateway-identity)
+    4. Inject tenant context headers (x-ai-gateway-tenant-id, x-ai-gateway-identity)
 
   on_request_body:
-    4. Model permission check
-    5. Rate limit check (RPM + TPM per tenant)
-    6. [Optional] Model Armor: sanitize prompt
-    7. Intent classification via Gemini 2.5 Flash Lite → model selection
-    8. LLM call via GenAI SDK (Gemini / Claude / Llama / Mistral on Vertex AI)
-    9. [Optional] Model Armor: sanitize response
-   10. Chargeback log to Cloud Logging with custom billing labels
-   11. ImmediateResponse(200) — OpenAI ChatCompletion JSON
+    5. Parse request body according to detected format
+    6. Model permission check
+    7. Rate limit check (RPM + TPM per tenant)
+    8. [Optional] Model Armor: sanitize prompt
+    9. Intent classification via Gemini 2.5 Flash Lite → model selection
+   10. LLM call via GenAI SDK (Gemini / Claude / Llama / Mistral on Vertex AI)
+   11. [Optional] Model Armor: sanitize response
+   12. Chargeback log to Cloud Logging with custom billing labels
+   13. ImmediateResponse(200) — response in the caller's original format
 """
 
 import json
 import logging
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "protodef"))
@@ -53,7 +64,7 @@ from envoy.service.ext_proc.v3 import external_processor_pb2 as ext_proc_pb2
 from identity_registry import IdentityRegistry, verify_iap_jwt
 from rate_limiter import RateLimiter
 from classifier import Classifier
-from llm_client import LLMClient
+from llm_client import LLMClient, parse_anthropic_request, parse_vertex_request
 from model_armor_guard import ModelArmorGuard
 from chargeback import ChargebackLogger
 
@@ -62,6 +73,10 @@ logger = logging.getLogger(__name__)
 
 PROJECT = os.environ.get("VERTEX_PROJECT", "")
 REGION = os.environ.get("VERTEX_REGION", "us-central1")
+
+# Regex to extract model name from Vertex AI generateContent URL path:
+#   /v1/projects/{project}/locations/{region}/publishers/google/models/{model}:generateContent
+_VERTEX_MODEL_RE = re.compile(r"/models/([^/:]+):generateContent")
 
 
 def _get_header(headers_obj, name: str) -> str | None:
@@ -72,7 +87,7 @@ def _get_header(headers_obj, name: str) -> str | None:
     return None
 
 
-def _immediate_response(status_code: int, message: str,
+def _immediate_response(status_code: int, message: str | bytes,
                          content_type: str = "application/json"):
     from envoy.service.ext_proc.v3.external_processor_pb2 import ImmediateResponse
     from envoy.type.v3.http_status_pb2 import HttpStatus
@@ -85,6 +100,25 @@ def _immediate_response(status_code: int, message: str,
     h.header.key = "content-type"
     h.header.value = content_type
     return ext_proc_pb2.ProcessingResponse(immediate_response=resp)
+
+
+def _detect_format(path: str) -> tuple[str, str | None]:
+    """Detect request format from URL path.
+
+    Returns (format, path_model) where format is one of:
+      "openai"     — POST /v1/chat/completions
+      "anthropic"  — POST /v1/messages
+      "vertex"     — POST /v1/projects/.../models/{model}:generateContent
+
+    path_model is only set for the "vertex" format (model name from the URL).
+    """
+    if path == "/v1/messages" or path.startswith("/v1/messages?"):
+        return "anthropic", None
+    m = _VERTEX_MODEL_RE.search(path)
+    if m:
+        return "vertex", m.group(1)
+    # Default: OpenAI ChatCompletion format
+    return "openai", None
 
 
 class AIGatewayCallout(CalloutServer):
@@ -122,13 +156,15 @@ class AIGatewayCallout(CalloutServer):
         super().__init__(*args, **kwargs)
         self.__class__._init_singletons()
         self._identity_data = None
+        self._request_format = "openai"   # "openai" | "anthropic" | "vertex"
+        self._path_model = None            # model name extracted from Vertex URL path
 
     # ------------------------------------------------------------------
-    # Phase 1: Request Headers — verify IAP JWT, lookup identity
+    # Phase 1: Request Headers — detect format, verify IAP JWT, lookup identity
     # ------------------------------------------------------------------
 
     def on_request_headers(self, headers, context):
-        """Verify IAP JWT and look up caller identity in the registry.
+        """Detect format, verify IAP JWT, and look up caller identity.
 
         IAP injects x-goog-iap-jwt-assertion after authenticating the caller.
         The email claim identifies both human users and service accounts:
@@ -136,6 +172,12 @@ class AIGatewayCallout(CalloutServer):
           - Service account (M2M): my-ai-app@project.iam.gserviceaccount.com
         Both are looked up the same way in the Firestore identity registry.
         """
+        # Detect request format from :path pseudo-header
+        path = _get_header(headers, ":path") or ""
+        self._request_format, self._path_model = _detect_format(path)
+        logger.debug("Request format=%s path_model=%s path=%s",
+                     self._request_format, self._path_model, path)
+
         iap_jwt = _get_header(headers, "x-goog-iap-jwt-assertion")
         if not iap_jwt:
             logger.warning("Request missing x-goog-iap-jwt-assertion")
@@ -189,14 +231,30 @@ class AIGatewayCallout(CalloutServer):
         except (json.JSONDecodeError, ValueError) as exc:
             return _immediate_response(400, f'{{"error":"Invalid JSON body: {exc}"}}')
 
-        messages = payload.get("messages", [])
+        # Parse the request body according to the detected format.
+        # All formats are normalised to OpenAI-style messages for internal processing.
+        fmt = self._request_format
+        if fmt == "anthropic":
+            messages, requested_model, max_tokens = parse_anthropic_request(payload)
+        elif fmt == "vertex":
+            messages, requested_model, max_tokens = parse_vertex_request(
+                payload, self._path_model
+            )
+        else:  # openai (default)
+            messages = payload.get("messages", [])
+            requested_model = payload.get("model")
+            max_tokens = payload.get("max_tokens", 2048)
+
         if not messages:
+            if fmt == "vertex":
+                return _immediate_response(
+                    400, '{"error":"Request body must contain a non-empty \'contents\' array"}'
+                )
             return _immediate_response(
                 400, '{"error":"Request body must contain a non-empty \'messages\' array"}'
             )
 
         # Model permission check
-        requested_model = payload.get("model")
         allowed_models = idd.get("allowed_models", [])
         if requested_model and allowed_models and requested_model not in allowed_models:
             return _immediate_response(
@@ -206,9 +264,7 @@ class AIGatewayCallout(CalloutServer):
             )
 
         # Rate limit check (RPM + TPM per tenant)
-        rpm_limit = idd.get(
-            "rate_limit_rpm", int(os.environ.get("DEFAULT_RPM", "20"))
-        )
+        rpm_limit = idd.get("rate_limit_rpm", int(os.environ.get("DEFAULT_RPM", "20")))
         tpm_limit = idd.get("rate_limit_tpm", 0)
         if not self._limiter.check(idd["tenant_id"], rpm_limit, tpm_limit):
             return _immediate_response(
@@ -217,7 +273,12 @@ class AIGatewayCallout(CalloutServer):
                 '"retry_after":60}',
             )
 
-        prompt = messages[-1].get("content", "") if messages else ""
+        # Extract last user message text for classification and content checks
+        prompt = ""
+        for msg in reversed(messages):
+            if msg.get("role") in ("user", None):
+                prompt = msg.get("content", "")
+                break
 
         # Model Armor: sanitize user prompt (optional)
         if self._armor:
@@ -229,7 +290,6 @@ class AIGatewayCallout(CalloutServer):
                 )
 
         # Intent classification → model selection
-        max_tokens = payload.get("max_tokens", 2048)
         if requested_model:
             intent, model_id = "EXPLICIT", requested_model
         else:
@@ -264,10 +324,20 @@ class AIGatewayCallout(CalloutServer):
             custom_labels=idd.get("custom_labels", {}),
         )
 
-        # Return OpenAI-format JSON as ImmediateResponse — bypasses ALB backend
-        body_bytes = self._llm.to_openai_format(
-            response, model_id, override_text=response_text
-        )
+        # Serialize response in the caller's original format
+        if fmt == "anthropic":
+            body_bytes = self._llm.to_anthropic_format(
+                response, model_id, override_text=response_text
+            )
+        elif fmt == "vertex":
+            body_bytes = self._llm.to_vertex_format(
+                response, model_id, override_text=response_text
+            )
+        else:
+            body_bytes = self._llm.to_openai_format(
+                response, model_id, override_text=response_text
+            )
+
         return _immediate_response(200, body_bytes, content_type="application/json")
 
 

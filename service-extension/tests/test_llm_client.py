@@ -1,4 +1,4 @@
-"""Unit tests for llm_client.py — multi-provider LLM calls and OpenAI format output."""
+"""Unit tests for llm_client.py — multi-provider LLM calls and response formatters."""
 
 import json
 from unittest.mock import MagicMock, patch
@@ -50,6 +50,10 @@ def llm_client():
         return client, mock_client
 
 
+# ---------------------------------------------------------------------------
+# LLM call routing
+# ---------------------------------------------------------------------------
+
 def test_google_model_call(llm_client):
     """Google publisher uses Gemini Content format."""
     client, mock_genai = llm_client
@@ -95,6 +99,34 @@ def test_mistral_model_call(llm_client):
     assert call_kwargs.kwargs["model"] == "mistral-medium-2505"
 
 
+def test_call_raises_on_unknown_model(llm_client):
+    """Calling with an unknown model ID should raise ValueError."""
+    client, _ = llm_client
+    with pytest.raises(ValueError, match="Unknown model"):
+        client.call("does-not-exist", SAMPLE_MESSAGES)
+
+
+def test_system_message_extracted_for_google(llm_client):
+    """System messages should be extracted as system_instruction for Gemini."""
+    client, mock_genai = llm_client
+    mock_genai.models.generate_content.return_value = _make_mock_response()
+
+    messages = [
+        {"role": "system", "content": "You are a coder."},
+        {"role": "user", "content": "Write hello world."},
+    ]
+    client.call("gemini-2.5-pro", messages)
+
+    call_kwargs = mock_genai.models.generate_content.call_args
+    config = call_kwargs.kwargs.get("config")
+    assert config is not None
+    assert "You are a coder." in str(config.system_instruction)
+
+
+# ---------------------------------------------------------------------------
+# Response formatters
+# ---------------------------------------------------------------------------
+
 def test_to_openai_format_structure(llm_client):
     """Output must be valid OpenAI ChatCompletion JSON."""
     client, _ = llm_client
@@ -123,26 +155,173 @@ def test_to_openai_format_with_override_text(llm_client):
     assert data["choices"][0]["message"]["content"] == "[Blocked]"
 
 
-def test_call_raises_on_unknown_model(llm_client):
-    """Calling with an unknown model ID should raise ValueError."""
+def test_to_anthropic_format_structure(llm_client):
+    """Output must be a valid Anthropic Messages API response."""
     client, _ = llm_client
-    with pytest.raises(ValueError, match="Unknown model"):
-        client.call("does-not-exist", SAMPLE_MESSAGES)
+    mock_resp = _make_mock_response("Hello from Claude!")
+    output = client.to_anthropic_format(mock_resp, "claude-sonnet-4-6")
+    data = json.loads(output)
+
+    assert data["type"] == "message"
+    assert data["role"] == "assistant"
+    assert data["model"] == "claude-sonnet-4-6"
+    assert len(data["content"]) == 1
+    assert data["content"][0]["type"] == "text"
+    assert data["content"][0]["text"] == "Hello from Claude!"
+    assert data["stop_reason"] == "end_turn"
+    assert data["usage"]["input_tokens"] == 10
+    assert data["usage"]["output_tokens"] == 5
 
 
-def test_system_message_extracted_for_google(llm_client):
-    """System messages should be extracted as system_instruction for Gemini."""
-    client, mock_genai = llm_client
-    mock_genai.models.generate_content.return_value = _make_mock_response()
+def test_to_anthropic_format_with_override_text(llm_client):
+    """override_text replaces the LLM text in Anthropic response."""
+    client, _ = llm_client
+    mock_resp = _make_mock_response("Original")
+    output = client.to_anthropic_format(mock_resp, "claude-sonnet-4-6",
+                                         override_text="[Response blocked by content policy]")
+    data = json.loads(output)
+    assert data["content"][0]["text"] == "[Response blocked by content policy]"
 
-    messages = [
-        {"role": "system", "content": "You are a coder."},
-        {"role": "user", "content": "Write hello world."},
-    ]
-    client.call("gemini-2.5-pro", messages)
 
-    call_kwargs = mock_genai.models.generate_content.call_args
-    config = call_kwargs.kwargs.get("config")
-    assert config is not None
-    # System instruction should contain the system message text
-    assert "You are a coder." in str(config.system_instruction)
+def test_to_vertex_format_structure(llm_client):
+    """Output must be a valid Vertex AI generateContent response."""
+    client, _ = llm_client
+    mock_resp = _make_mock_response("The sky is blue due to Rayleigh scattering.")
+    output = client.to_vertex_format(mock_resp, "gemini-2.5-pro")
+    data = json.loads(output)
+
+    assert "candidates" in data
+    assert len(data["candidates"]) == 1
+    candidate = data["candidates"][0]
+    assert candidate["content"]["role"] == "model"
+    assert len(candidate["content"]["parts"]) == 1
+    assert "Rayleigh" in candidate["content"]["parts"][0]["text"]
+    assert candidate["finishReason"] == "STOP"
+
+    usage = data["usageMetadata"]
+    assert usage["promptTokenCount"] == 10
+    assert usage["candidatesTokenCount"] == 5
+    assert usage["totalTokenCount"] == 15
+
+
+def test_to_vertex_format_with_override_text(llm_client):
+    """override_text replaces the LLM text in Vertex response."""
+    client, _ = llm_client
+    mock_resp = _make_mock_response("Original")
+    output = client.to_vertex_format(mock_resp, "gemini-2.5-pro",
+                                      override_text="[Blocked]")
+    data = json.loads(output)
+    assert data["candidates"][0]["content"]["parts"][0]["text"] == "[Blocked]"
+
+
+# ---------------------------------------------------------------------------
+# Request format parsers
+# ---------------------------------------------------------------------------
+
+def test_parse_anthropic_request_basic():
+    from llm_client import parse_anthropic_request
+    body = {
+        "model": "claude-sonnet-4-6",
+        "messages": [{"role": "user", "content": "Hello"}],
+        "max_tokens": 512,
+    }
+    messages, model, max_tokens = parse_anthropic_request(body)
+    assert model == "claude-sonnet-4-6"
+    assert max_tokens == 512
+    user_msgs = [m for m in messages if m["role"] == "user"]
+    assert any("Hello" in m["content"] for m in user_msgs)
+
+
+def test_parse_anthropic_request_with_system():
+    from llm_client import parse_anthropic_request
+    body = {
+        "model": "claude-sonnet-4-6",
+        "system": "You are a coding assistant.",
+        "messages": [{"role": "user", "content": "Write hello world"}],
+        "max_tokens": 1024,
+    }
+    messages, model, max_tokens = parse_anthropic_request(body)
+    system_msgs = [m for m in messages if m["role"] == "system"]
+    assert len(system_msgs) == 1
+    assert "coding assistant" in system_msgs[0]["content"]
+
+
+def test_parse_anthropic_request_content_blocks():
+    """Content can be a list of typed blocks, not just a string."""
+    from llm_client import parse_anthropic_request
+    body = {
+        "model": "claude-sonnet-4-6",
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "Part one "},
+                {"type": "text", "text": "part two"},
+            ]},
+        ],
+        "max_tokens": 256,
+    }
+    messages, _, _ = parse_anthropic_request(body)
+    user_msgs = [m for m in messages if m["role"] == "user"]
+    assert "Part one part two" in user_msgs[0]["content"]
+
+
+def test_parse_anthropic_request_assistant_role():
+    """Anthropic assistant role maps to OpenAI assistant role."""
+    from llm_client import parse_anthropic_request
+    body = {
+        "messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello"},
+            {"role": "user", "content": "Thanks"},
+        ],
+        "max_tokens": 256,
+    }
+    messages, _, _ = parse_anthropic_request(body)
+    roles = [m["role"] for m in messages]
+    assert "assistant" in roles
+
+
+def test_parse_vertex_request_basic():
+    from llm_client import parse_vertex_request
+    body = {
+        "contents": [
+            {"role": "user", "parts": [{"text": "Why is the sky blue?"}]}
+        ],
+        "generationConfig": {"maxOutputTokens": 1024},
+    }
+    messages, model, max_tokens = parse_vertex_request(body, "gemini-2.5-pro")
+    assert model == "gemini-2.5-pro"
+    assert max_tokens == 1024
+    user_msgs = [m for m in messages if m["role"] == "user"]
+    assert any("sky" in m["content"] for m in user_msgs)
+
+
+def test_parse_vertex_request_with_system_instruction():
+    from llm_client import parse_vertex_request
+    body = {
+        "contents": [
+            {"role": "user", "parts": [{"text": "Hello"}]}
+        ],
+        "systemInstruction": {
+            "parts": [{"text": "You are a concise assistant."}]
+        },
+    }
+    messages, _, _ = parse_vertex_request(body, "gemini-2.5-flash")
+    system_msgs = [m for m in messages if m["role"] == "system"]
+    assert len(system_msgs) == 1
+    assert "concise" in system_msgs[0]["content"]
+
+
+def test_parse_vertex_request_model_role():
+    """Vertex 'model' role maps to OpenAI 'assistant' role."""
+    from llm_client import parse_vertex_request
+    body = {
+        "contents": [
+            {"role": "user", "parts": [{"text": "Hi"}]},
+            {"role": "model", "parts": [{"text": "Hello"}]},
+            {"role": "user", "parts": [{"text": "Thanks"}]},
+        ],
+    }
+    messages, _, _ = parse_vertex_request(body, "gemini-2.5-pro")
+    roles = [m["role"] for m in messages]
+    assert "assistant" in roles
+    assert "model" not in roles

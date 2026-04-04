@@ -1,453 +1,833 @@
-# AI Gateway
+# Model Router
 
-A production-ready, one-command-deployable AI gateway built on Google Cloud.
-
-Hooks into an internal Application Load Balancer via a gRPC Service Extension.
-Upstream AI apps, agentic workflows, and customer-facing AI applications call
-the gateway's HTTPS endpoint — the gateway handles authentication, routing,
-rate limiting, content safety, and chargeback logging transparently.
+> A self-hosted, production-ready AI model gateway for Google Cloud.
+> One endpoint. Any model. Full visibility.
 
 ---
 
-## How It Is Called
+## The Problem
 
-**Callers use a single OpenAI-compatible HTTPS endpoint** on the internal ALB.
-There is no SDK, no new protocol, and no provider-specific URL to learn:
+Teams building AI applications on Google Cloud face the same set of problems repeatedly:
 
-```
-POST https://<INTERNAL_ALB_IP>/v1/chat/completions
-x-goog-iap-jwt-assertion: <IAP token>
-Content-Type: application/json
+- **Every app manages its own credentials** — service account keys scattered across codebases, no central revocation
+- **No control over which models teams use** — one team runs expensive Opus for simple Q&A; another can't access the model they need
+- **Rate limiting is DIY** — nothing stops a runaway agentic workflow from exhausting quota and affecting other apps
+- **Zero billing visibility** — finance asks "how much did AI cost last month?" and the answer is "we don't know, by project"
+- **No content guardrails** — prompt injection, PII leakage, and harmful content depend on each team implementing their own checks
+- **Changing models breaks apps** — swap Gemini for Claude and every caller has to update their code and credentials
 
-{
-  "messages": [{"role": "user", "content": "Write a Python quicksort"}]
-}
-```
+---
 
-The gateway returns an **OpenAI ChatCompletion** response regardless of which
-underlying model (Gemini, Claude, Llama, Mistral) handled the request.
-Existing code using the OpenAI Python SDK works without modification — just
-point `base_url` at the gateway and include the IAP token as a header.
+## What Model Router Does
 
-### What happens under the hood
+Model Router sits between your upstream AI applications and Vertex AI. It is a single **internal HTTPS endpoint** that:
 
-```
-Upstream AI App / Agentic Workflow
-        │  HTTPS POST /v1/chat/completions
-        ▼
-Internal Application Load Balancer
-        │
-        ├─ IAP: authenticate caller (human or service account)
-        │       unauthenticated → 401 (never reaches gateway)
-        │
-        │  x-goog-iap-jwt-assertion header injected ↓
-        ▼
-Service Extension (gRPC, Envoy ext_proc protocol)
-  ← The ALB calls this; callers never interact with it directly →
-        │
-  1.  Verify IAP JWT → extract caller email
-  2.  Lookup identity in Firestore registry
-       (allowed models, rate limits, custom billing labels)
-       Auto-provision with defaults if enabled
-  3.  Identity enabled? Model allowed?
-  4.  Rate limit: RPM + TPM per tenant
-  5.  [Optional] Model Armor: sanitize prompt
-  6.  Classify intent → Gemini 2.5 Flash Lite
-       → select best model from caller's allowed list
-  7.  Call model → Google GenAI SDK
-       → Gemini / Claude / Llama / Mistral on Vertex AI
-  8.  [Optional] Model Armor: sanitize response
-  9.  Chargeback log → Cloud Logging (custom billing labels)
-  10. ImmediateResponse(200) → OpenAI ChatCompletion JSON
-        │
-        ▼
-Caller receives response ← ALB forwards ImmediateResponse
-```
-
-The **Service Extension is a gRPC server** using the Envoy External Processor
-(ext_proc) protocol. It is not a REST API and is never called directly. The
-ALB makes the gRPC callout internally on every request.
-
-### Supported API formats
-
-| Caller sends | Gateway response |
-|---|---|
-| `POST /v1/chat/completions` (OpenAI format) | OpenAI ChatCompletion JSON |
-
-All callers use this one endpoint. The gateway translates internally to each
-provider's native format (Gemini `contents`, Anthropic Messages API, MaaS
-OpenAI-compatible) before calling Vertex AI. Callers do not need to know
-which model is being used.
+1. **Authenticates every caller** using Google IAP — no credentials in app code, works for humans and service accounts
+2. **Enforces per-caller policies** — which models each app can use, rate limits (RPM + TPM), enabled/disabled
+3. **Routes to the right model automatically** — classifies the intent of each prompt and picks the best model from the caller's allowed list
+4. **Calls Vertex AI on behalf of the caller** — Gemini, Claude, Llama, Mistral — callers use their existing SDK format (OpenAI, Anthropic, or Vertex AI) without changing a line of code
+5. **Logs chargeback events** with custom labels (team, cost center, environment) — queryable in BigQuery for billing reports
+6. **Optionally sanitizes prompts and responses** via Google Cloud Model Armor
 
 ---
 
 ## Architecture
 
+```mermaid
+flowchart TD
+    subgraph apps["Your Applications"]
+        A1["Internal AI App\n(service account)"]
+        A2["Agentic Workflow\n(service account)"]
+        A3["Customer-facing App\n(service account)"]
+    end
+
+    subgraph gateway["Model Router · Google Cloud VPC"]
+        direction TB
+        ALB["Internal Application Load Balancer\nPOST /v1/chat/completions  ← OpenAI SDK\nPOST /v1/messages  ← Anthropic SDK\nPOST /v1/projects/.../generateContent  ← Vertex AI SDK"]
+        IAP["Identity-Aware Proxy\nAuthN via Okta / Microsoft Entra / Google Workspace"]
+        EXT["Service Extension\nCloud Run · gRPC callout"]
+        FS[("Firestore\nIdentity Registry")]
+        CLS["Gemini 2.5 Flash Lite\nIntent Classifier"]
+        MA["Model Armor\nContent Safety · optional"]
+        LOG["Cloud Logging\nChargeback Events"]
+        BQ[("BigQuery\nUsage & Billing")]
+    end
+
+    subgraph vertex["Vertex AI · Model Garden"]
+        M1["Gemini 2.5 Pro / Flash"]
+        M2["Claude Sonnet · Opus · Haiku"]
+        M3["Llama 4 Maverick · Scout"]
+        M4["Mistral Medium · Small"]
+    end
+
+    A1 -->|"IAP token + JSON"| ALB
+    A2 --> ALB
+    A3 --> ALB
+    ALB --> IAP
+    IAP -->|"Unauthenticated → 401"| apps
+    IAP -->|"JWT injected"| EXT
+    EXT <-->|"Lookup identity\nrate limits · models · labels"| FS
+    EXT -->|"Classify prompt"| CLS
+    EXT -->|"optional"| MA
+    EXT -->|"GenAI SDK"| M1
+    EXT --> M2
+    EXT --> M3
+    EXT --> M4
+    EXT -->|"Response in caller's format\n(OpenAI / Anthropic / Vertex)"| ALB
+    EXT --> LOG
+    LOG -->|"Export"| BQ
 ```
-Internal AI Apps           ─┐
-Agentic Workflows           ─┤──► Internal Application Load Balancer
-Customer-facing AI Apps     ─┘              │
-(all originate from within                  │
- the organization's network)                │
-                                            ▼
-                              IAP (Identity-Aware Proxy)
-                              Authenticates every caller before the gateway:
-                               • Human users  → Okta / Microsoft Entra ID OIDC
-                               • Service accounts (M2M) → Google Service Account
-                              Unauthenticated → 401 (never reaches gateway)
-                                            │
-                                            ▼
-                              Service Extension (Cloud Run — gRPC)
-                              ← ALB calls this via gRPC ext_proc protocol →
+
+### Request flow
+
+```mermaid
+sequenceDiagram
+    participant App as Upstream App
+    participant ALB as Internal ALB + IAP
+    participant Ext as Service Extension
+    participant FS as Firestore
+    participant LLM as Vertex AI
+
+    App->>ALB: POST /v1/chat/completions (OpenAI)<br/>or POST /v1/messages (Anthropic)<br/>or POST /v1/.../generateContent (Vertex AI)<br/>x-goog-iap-jwt-assertion: <token>
+    ALB->>ALB: IAP verifies token<br/>rejects if unauthenticated
+    ALB->>Ext: gRPC callout (ext_proc)<br/>REQUEST_HEADERS
+    Ext->>FS: Lookup caller identity<br/>(60s cache)
+    FS-->>Ext: policy: allowed models,<br/>rate limits, labels
+    Ext->>Ext: Check rate limit (RPM + TPM)
+    ALB->>Ext: gRPC callout (ext_proc)<br/>REQUEST_BODY
+    Ext->>Ext: Classify intent →<br/>select model
+    Ext->>LLM: GenAI SDK call
+    LLM-->>Ext: Response + token counts
+    Ext->>Ext: Log chargeback event<br/>with custom labels
+    Ext->>Ext: Serialize response in<br/>caller's original format
+    Ext-->>ALB: ImmediateResponse 200<br/>OpenAI / Anthropic / Vertex JSON
+    ALB-->>App: Response
 ```
 
-### Caller identity
+---
 
-IAP always provides an `email` claim in the JWT, regardless of caller type:
+## Components
 
-| Caller type | IAP email claim |
+### Mandatory
+
+| Component | What it does |
 |---|---|
-| Human user (interactive app) | `alice@company.com` |
-| Internal AI app / agentic workflow (service account) | `my-ai-app@my-project.iam.gserviceaccount.com` |
-| Customer-facing app (service account) | `customer-app@my-project.iam.gserviceaccount.com` |
+| **Internal ALB** | Single HTTPS entry point for all callers. Runs on your VPC — not publicly reachable. |
+| **IAP (Identity-Aware Proxy)** | Authenticates every caller at the ALB before any request reaches the gateway. Zero credentials in application code. |
+| **Service Extension** | Cloud Run gRPC service. Implements all gateway logic: identity lookup, rate limiting, model routing, LLM calls, logging. |
+| **Firestore** | Serverless document store. Holds the identity registry (who can call what, at what rate) and rate limit counters. |
+| **Artifact Registry** | Stores the Docker images for Service Extension and Health Backend. |
+| **Health Backend** | Minimal Cloud Run service (FastAPI). Required by the ALB as a configured backend. Receives only ALB health probes — no real traffic. |
+| **VPC** | Network boundary. Can be created by Terraform or you can bring your own. |
 
-Both are looked up identically in the Firestore identity registry. No special
-handling is needed for machine-to-machine callers — IAP handles the credential;
-the registry holds the policy.
+### Optional
 
-### Supported Models
-
-| Provider | Model | Gateway ID |
+| Component | Enable with | What it adds |
 |---|---|---|
-| Google | Gemini 2.5 Pro | `gemini-2.5-pro` |
-| Google | Gemini 2.5 Flash | `gemini-2.5-flash` |
-| Google | Gemini 2.5 Flash Lite | `gemini-2.5-flash-lite` |
-| Anthropic | Claude Sonnet 4.6 | `claude-sonnet-4-6` |
-| Anthropic | Claude Opus 4.6 | `claude-opus-4-6` |
-| Anthropic | Claude Haiku 4.5 | `claude-haiku-4-5` |
-| Meta | Llama 4 Maverick | `llama-4-maverick` |
-| Meta | Llama 4 Scout | `llama-4-scout` |
-| Meta | Llama 3.3 70B | `llama-3.3-70b` |
-| Mistral | Mistral Medium 3 | `mistral-medium-3` |
-| Mistral | Mistral Small 3.1 | `mistral-small-3-1` |
+| **Model Armor** | `enable_model_armor = true` | Scans prompts and responses for dangerous content, PII, prompt injection, and malicious URIs before they reach the model or the caller. |
+| **Memorystore Redis** | `enable_redis = true` | Replaces Firestore for rate limiting. Required for workloads above ~1,000 RPM. Sub-millisecond latency vs ~10ms Firestore. |
+| **BigQuery export** | Provisioned by default | Exports every chargeback log entry to `ai_gateway.usage_events`. Query by cost center, team, or model for billing reports. |
+| **Custom classifier config** | `classifier_config_gcs_uri` | Override the default routing rules (intents, few-shot examples, model mappings) at runtime from GCS without rebuilding the container. |
+| **Auto-provisioning** | `identity_auto_provision = true` | Any IAP-authenticated caller gets default rate limits automatically. No pre-registration needed; override specific callers in Firestore. |
 
 ---
 
-## Repository Structure
+## Supported Models
 
+All models are accessed via the **Google GenAI SDK** through Vertex AI.
+Callers can use any of three supported wire formats — the gateway translates internally and routes to the right model.
+
+| Provider | Model | Gateway ID | Best for |
+|---|---|---|---|
+| Google | Gemini 2.5 Pro | `gemini-2.5-pro` | Complex reasoning, code, multimodal |
+| Google | Gemini 2.5 Flash | `gemini-2.5-flash` | High-throughput, cost-efficient |
+| Google | Gemini 2.5 Flash Lite | `gemini-2.5-flash-lite` | Classification, simple tasks (used internally for routing) |
+| Anthropic | Claude Sonnet 4.6 | `claude-sonnet-4-6` | Balanced reasoning and coding |
+| Anthropic | Claude Opus 4.6 | `claude-opus-4-6` | Most capable, complex multi-step tasks |
+| Anthropic | Claude Haiku 4.5 | `claude-haiku-4-5` | Fastest, extraction, Q&A |
+| Meta | Llama 4 Maverick | `llama-4-maverick` | Large multimodal, strong open-model performance |
+| Meta | Llama 4 Scout | `llama-4-scout` | Long context, cost-effective |
+| Meta | Llama 3.3 70B | `llama-3.3-70b` | General-purpose open model |
+| Mistral | Mistral Medium 3 | `mistral-medium-3` | Multilingual, code |
+| Mistral | Mistral Small 3.1 | `mistral-small-3-1` | Fast inference, lower cost |
+
+> All partner models (Claude, Llama, Mistral) are accessed via
+> [Vertex AI Model Garden](https://cloud.google.com/vertex-ai/generative-ai/docs/partner-models/use-partner-models).
+> No separate API keys or provider accounts are needed — billing goes through your GCP project.
+
+### How model selection works
+
+```mermaid
+flowchart LR
+    A["Incoming request"] --> B{Explicit model\nin request body?}
+    B -->|"Yes:\n{model: claude-sonnet-4-6}"| C{Model in caller's\nallowed list?}
+    C -->|No| D["403 Not allowed"]
+    C -->|Yes| E["Call that model"]
+    B -->|No| F["Gemini 2.5 Flash Lite\nclassifies intent"]
+    F --> G{Intent}
+    G -->|CODE / ANALYSIS| H["Preferred model\nfrom intent config\ne.g. gemini-2.5-pro"]
+    G -->|CREATIVE / GENERAL| I["Preferred model\nfrom intent config\ne.g. gemini-2.5-flash"]
+    H --> J{In caller's\nallowed list?}
+    I --> J
+    J -->|Yes| E
+    J -->|No| K["First model in\ncaller's allowed list"]
+    K --> E
 ```
-modelrouter/
-├── service-extension/          # Core gateway (Cloud Run — gRPC service)
-│   ├── service_callout.py      # Callout: IAP auth → rate limit → route → LLM
-│   ├── identity_registry.py    # IAP JWT verification + Firestore identity lookup
-│   ├── rate_limiter.py         # Firestore (default) or Redis rate limiting
-│   ├── classifier.py           # Intent classifier (Gemini 2.5 Flash Lite)
-│   ├── classifier_config.yaml  # Customisable: intents, few-shot, model mappings
-│   ├── llm_client.py           # GenAI SDK multi-provider wrapper
-│   ├── model_armor_guard.py    # Content safety (optional)
-│   ├── chargeback.py           # Billing logs with custom labels → BigQuery
-│   └── tests/                  # Unit tests (mock-based, no GCP required)
-├── health-backend/             # Minimal FastAPI (ALB health probe target only)
-├── infra/                      # Terraform IaC — feature-flagged modules
-│   ├── main.tf                 # Orchestration
-│   ├── variables.tf            # All configuration knobs
-│   └── modules/
-│       ├── vpc/                # VPC, subnets, proxy-only subnet, VPC connector
-│       ├── firestore/          # Identity registry + rate counters
-│       ├── memorystore/        # Redis (enable_redis=true)
-│       ├── load-balancer/      # Internal ALB + IAP
-│       ├── model-armor/        # Content safety (enable_model_armor=true)
-│       └── service-extension/  # LB Traffic Extension resource
-├── tests/e2e/                  # End-to-end tests (requires deployed gateway)
-├── scripts/
-│   ├── build_and_push.sh       # Build + push Docker images
-│   └── seed_identities.py      # Provision identities in Firestore
-└── .github/workflows/          # CI (test + validate) and CD (build + deploy)
+
+**To use a specific model**, include it in the request body:
+```json
+{"model": "claude-sonnet-4-6", "messages": [...]}
 ```
+
+**To let the gateway pick**, omit the `model` field. The gateway classifies the prompt
+and picks the best model from the caller's `allowed_models` list in Firestore.
 
 ---
 
-## Quick Start
+## User Guide
 
 ### Prerequisites
 
-- GCP project with billing enabled
-- `gcloud`, `terraform >= 1.5`, `docker`
-- IAP OAuth2 credentials (create at Cloud Console → APIs → Credentials)
+Before you start, make sure you have:
 
-### 1. Clone and configure
+- [ ] A GCP project with billing enabled
+- [ ] The following tools installed locally:
+  - `gcloud` CLI ([install](https://cloud.google.com/sdk/docs/install)) — authenticated with `gcloud auth login`
+  - `terraform >= 1.5` ([install](https://developer.hashicorp.com/terraform/install))
+  - `docker` ([install](https://docs.docker.com/get-docker/))
+- [ ] Sufficient IAM permissions in your GCP project (Owner or the following roles):
+  - `roles/compute.admin`
+  - `roles/run.admin`
+  - `roles/datastore.owner`
+  - `roles/iam.serviceAccountAdmin`
+  - `roles/iap.admin`
+  - `roles/artifactregistry.admin`
+
+---
+
+### Step 1 — Clone the repository
 
 ```bash
 git clone https://github.com/aiarchitect2406/modelrouter.git
 cd modelrouter
-cp infra/terraform.tfvars.example infra/terraform.tfvars
-# Edit infra/terraform.tfvars — fill in project_id and IAP client credentials
 ```
 
-### 2. Build and push images
+---
+
+### Step 2 — Enable required APIs
+
+```bash
+gcloud services enable \
+    compute.googleapis.com \
+    run.googleapis.com \
+    firestore.googleapis.com \
+    logging.googleapis.com \
+    monitoring.googleapis.com \
+    bigquery.googleapis.com \
+    artifactregistry.googleapis.com \
+    networkservices.googleapis.com \
+    iap.googleapis.com \
+    vpcaccess.googleapis.com \
+    --project=YOUR_PROJECT_ID
+```
+
+---
+
+### Step 3 — Configure IAP credentials
+
+IAP needs an OAuth 2.0 client to authenticate callers.
+
+1. Open [APIs & Services → Credentials](https://console.cloud.google.com/apis/credentials) in Cloud Console
+2. Click **Create Credentials → OAuth client ID**
+3. Application type: **Web application**
+4. Name: `model-router-iap`
+5. Authorised redirect URIs: leave empty for now (IAP fills this in)
+6. Click **Create** — copy the **Client ID** and **Client Secret**
+
+**Configuring external identity providers (optional):**
+
+If your callers authenticate via Okta or Microsoft Entra ID rather than Google Workspace:
+
+1. Go to [Security → Identity-Aware Proxy](https://console.cloud.google.com/security/iap)
+2. Select your backend service → **Edit OAuth client → External identities**
+3. Add an OIDC provider:
+   - **Okta**: issuer = `https://YOUR_ORG.okta.com`, client ID and secret from your Okta OIDC app
+   - **Microsoft Entra ID**: issuer = `https://login.microsoftonline.com/YOUR_TENANT_ID/v2.0`, client ID and secret from your Entra app registration
+
+---
+
+### Step 4 — Build and push container images
 
 ```bash
 ./scripts/build_and_push.sh YOUR_PROJECT_ID us-central1
 ```
 
-### 3. Deploy
+This builds two Docker images and pushes them to Artifact Registry:
+- `ai-gateway/service-extension:latest` — the core gateway
+- `ai-gateway/health-backend:latest` — the ALB health probe target
+
+---
+
+### Step 5 — Configure Terraform
+
+```bash
+cp infra/terraform.tfvars.example infra/terraform.tfvars
+```
+
+Edit `infra/terraform.tfvars` with your values:
+
+```hcl
+project_id            = "your-gcp-project-id"
+region                = "us-central1"
+service_ext_image     = "us-central1-docker.pkg.dev/your-gcp-project-id/ai-gateway/service-extension:latest"
+health_backend_image  = "us-central1-docker.pkg.dev/your-gcp-project-id/ai-gateway/health-backend:latest"
+
+# From Step 3
+iap_oauth_client_id     = "123456789-abc.apps.googleusercontent.com"
+iap_oauth_client_secret = "GOCSPX-..."
+
+# Set to true to auto-create access records for any IAP-authenticated caller.
+# Set to false if you want to explicitly approve each caller (recommended for production).
+identity_auto_provision = false
+
+# Optional features — all false by default
+enable_redis       = false   # set true for workloads above 1,000 RPM
+enable_model_armor = false   # set true to enable content safety filtering
+```
+
+**Using an existing VPC** (skip if using `create_vpc = true`):
+
+```hcl
+create_vpc = false
+vpc_id     = "projects/YOUR_PROJECT/global/networks/YOUR_VPC"
+subnet_id  = "projects/YOUR_PROJECT/regions/us-central1/subnetworks/YOUR_SUBNET"
+```
+
+---
+
+### Step 6 — Deploy
 
 ```bash
 cd infra
 terraform init
-terraform apply
-# Outputs: gateway_url (internal ALB IP), registry_url, bigquery_table
+terraform plan   # review what will be created
+terraform apply  # type "yes" to confirm
 ```
 
-### 4. Provision callers
+Terraform creates all resources in one pass (~5–8 minutes). At the end, it outputs:
 
-**Option A — Explicit provisioning (full control):**
+```
+gateway_url           = "https://10.100.0.5"    ← internal ALB IP
+service_ext_url       = "https://ai-gateway-service-ext-xxx.run.app"
+artifact_registry_url = "us-central1-docker.pkg.dev/your-project/ai-gateway"
+bigquery_table        = "your-project.ai_gateway.usage_events"
+seed_command_example  = "python scripts/seed_identities.py ..."
+```
+
+Note the `gateway_url` — this is what your upstream apps call.
+
+---
+
+### Step 7 — Provision caller access
+
+Each caller (a service account for an AI app, or a user email) needs a record in the identity registry before it can use the gateway.
+
+**Provision a service account (for an AI app or agentic workflow):**
 
 ```bash
 python scripts/seed_identities.py \
     --project YOUR_PROJECT_ID \
-    --identity alice@company.com \           # human user
-    --tenant platform-team \
-    --models "gemini-2.5-pro,gemini-2.5-flash" \
+    --identity my-ai-app@your-project.iam.gserviceaccount.com \
+    --tenant search-team \
+    --models "gemini-2.5-pro,gemini-2.5-flash,claude-sonnet-4-6" \
     --rpm 200 \
+    --tpm 2000000 \
     --labels '{"env":"prod","cost_center":"CC-001","team":"search"}'
-
-# For a machine-to-machine agentic workflow:
-python scripts/seed_identities.py \
-    --project YOUR_PROJECT_ID \
-    --identity my-ai-app@my-project.iam.gserviceaccount.com \
-    --tenant platform-team \
-    --models "gemini-2.5-pro,claude-sonnet-4-6" \
-    --rpm 500 \
-    --labels '{"env":"prod","cost_center":"CC-002","team":"ml-platform"}'
 ```
 
-**Option B — Auto-provision (frictionless onboarding):**
-
-Set `identity_auto_provision = true` in `terraform.tfvars`. Any IAP-authenticated
-caller gets default limits (`DEFAULT_RPM=20`, `DEFAULT_TPM=100000`, model=`gemini-2.5-flash`)
-on first request. Override in Firestore for callers that need higher limits or
-access to additional models.
-
-### 5. Send requests
+**Provision a human user (for interactive apps):**
 
 ```bash
-# Get IAP token (for service accounts, use Workload Identity or key file)
+python scripts/seed_identities.py \
+    --project YOUR_PROJECT_ID \
+    --identity alice@your-company.com \
+    --tenant platform-team \
+    --models "gemini-2.5-flash" \
+    --rpm 50 \
+    --labels '{"env":"dev","cost_center":"CC-002","team":"platform"}'
+```
+
+**Key fields:**
+
+| Field | Description |
+|---|---|
+| `identity` | IAP email — service account or user email |
+| `tenant` | Logical group name for billing grouping |
+| `models` | Comma-separated list of model IDs this caller is allowed to use |
+| `rpm` | Maximum requests per minute |
+| `tpm` | Maximum tokens per minute |
+| `labels` | Custom key-value pairs that appear in every chargeback log (use for cost center, team, product) |
+
+> **Alternative — auto-provision mode:** Set `identity_auto_provision = true` in `terraform.tfvars`
+> and re-apply. Any IAP-authenticated caller gets default limits on first request.
+> You can then override individual callers in Firestore with higher limits or broader model access.
+
+---
+
+### Step 8 — Send your first request
+
+Get an IAP token for your caller. For a service account:
+
+```bash
+# Authenticate as the service account
+gcloud auth activate-service-account \
+    my-ai-app@your-project.iam.gserviceaccount.com \
+    --key-file=key.json
+
 IAP_TOKEN=$(gcloud auth print-identity-token \
     --audiences=YOUR_IAP_CLIENT_ID \
     --include-email)
-
-# OpenAI-compatible request — the gateway picks the best model automatically
-curl -X POST https://GATEWAY_IP/v1/chat/completions \
-    -H "x-goog-iap-jwt-assertion: ${IAP_TOKEN}" \
-    -H "Content-Type: application/json" \
-    -d '{"messages": [{"role": "user", "content": "Write a Python quicksort"}]}'
-
-# Request a specific model explicitly
-curl -X POST https://GATEWAY_IP/v1/chat/completions \
-    -H "x-goog-iap-jwt-assertion: ${IAP_TOKEN}" \
-    -H "Content-Type: application/json" \
-    -d '{"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
-**OpenAI Python SDK (no code changes needed):**
+For a user account (development):
+```bash
+IAP_TOKEN=$(gcloud auth print-identity-token \
+    --audiences=YOUR_IAP_CLIENT_ID \
+    --include-email)
+```
+
+**Call the gateway (let it choose the model):**
+
+```bash
+curl -s -X POST https://GATEWAY_IP/v1/chat/completions \
+    -H "x-goog-iap-jwt-assertion: ${IAP_TOKEN}" \
+    -H "Content-Type: application/json" \
+    -d '{
+        "messages": [
+            {"role": "user", "content": "Write a Python function to sort a list of dictionaries by a key"}
+        ]
+    }' | jq .
+```
+
+**Request a specific model:**
+
+```bash
+curl -s -X POST https://GATEWAY_IP/v1/chat/completions \
+    -H "x-goog-iap-jwt-assertion: ${IAP_TOKEN}" \
+    -H "Content-Type: application/json" \
+    -d '{
+        "model": "claude-sonnet-4-6",
+        "messages": [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "Explain transformer attention in simple terms"}
+        ],
+        "max_tokens": 1024
+    }' | jq .
+```
+
+**Response format (OpenAI ChatCompletion — for curl / OpenAI SDK callers):**
+
+```json
+{
+  "id": "chatcmpl-a1b2c3d4e5f6",
+  "object": "chat.completion",
+  "created": 1743724800,
+  "model": "claude-sonnet-4-6",
+  "choices": [{
+    "index": 0,
+    "message": {
+      "role": "assistant",
+      "content": "Transformer attention is..."
+    },
+    "finish_reason": "stop"
+  }],
+  "usage": {
+    "prompt_tokens": 28,
+    "completion_tokens": 312,
+    "total_tokens": 340
+  }
+}
+```
+
+The gateway supports three wire formats. Pick the SDK your application already uses — no changes to your existing code needed beyond pointing at the gateway URL.
+
+**Using the OpenAI Python SDK:**
 
 ```python
+import google.auth
+import google.auth.transport.requests
 from openai import OpenAI
+
+def get_iap_token(audience: str) -> str:
+    credentials, _ = google.auth.default()
+    credentials.refresh(google.auth.transport.requests.Request())
+    return credentials.token
+
+GATEWAY_IP = "10.100.0.5"       # from terraform output gateway_url
+IAP_AUDIENCE = "YOUR_CLIENT_ID"  # from Step 3
+
+client = OpenAI(
+    base_url=f"https://{GATEWAY_IP}/v1",
+    api_key="unused",            # auth is via the IAP token header
+    default_headers={
+        "x-goog-iap-jwt-assertion": get_iap_token(IAP_AUDIENCE)
+    },
+)
+
+response = client.chat.completions.create(
+    messages=[{"role": "user", "content": "Write a Python quicksort"}],
+    # Omit model to let the gateway route automatically, or specify:
+    # model="gemini-2.5-pro"
+)
+print(response.choices[0].message.content)
+```
+
+**Using the Anthropic Python SDK (POST /v1/messages):**
+
+Apps that already use the Anthropic Python SDK can point at the gateway with no code changes. The gateway accepts the native Anthropic Messages API format and returns a native Anthropic response.
+
+```python
+import anthropic
 import google.auth
 import google.auth.transport.requests
 
 def get_iap_token(audience: str) -> str:
     credentials, _ = google.auth.default()
-    auth_request = google.auth.transport.requests.Request()
-    credentials.refresh(auth_request)
+    credentials.refresh(google.auth.transport.requests.Request())
     return credentials.token
 
-client = OpenAI(
-    base_url="https://GATEWAY_IP/v1",
-    api_key="unused",  # auth is via the IAP token header
-    default_headers={"x-goog-iap-jwt-assertion": get_iap_token("YOUR_IAP_CLIENT_ID")},
+GATEWAY_IP = "10.100.0.5"
+IAP_AUDIENCE = "YOUR_CLIENT_ID"
+
+client = anthropic.Anthropic(
+    base_url=f"https://{GATEWAY_IP}",
+    api_key="unused",                   # auth is via the IAP token header
+    default_headers={
+        "x-goog-iap-jwt-assertion": get_iap_token(IAP_AUDIENCE)
+    },
 )
 
-response = client.chat.completions.create(
-    model="gemini-2.5-pro",  # or omit to let the gateway classify and pick
-    messages=[{"role": "user", "content": "Write a Python quicksort"}],
+message = client.messages.create(
+    model="claude-sonnet-4-6",          # or any model in the caller's allowed list
+    max_tokens=1024,
+    system="You are a helpful coding assistant.",
+    messages=[{"role": "user", "content": "Explain Python generators"}],
 )
-print(response.choices[0].message.content)
+print(message.content[0].text)
 ```
 
----
-
-## Identity Registry and Onboarding
-
-The Firestore `identities` collection maps IAP caller email → gateway policy.
+The gateway returns a response in the Anthropic Messages API format:
 
 ```json
 {
-  "identity": "my-ai-app@my-project.iam.gserviceaccount.com",
-  "tenant_id": "ml-platform",
-  "enabled": true,
-  "allowed_models": ["gemini-2.5-pro", "gemini-2.5-flash", "claude-sonnet-4-6"],
-  "rate_limit_rpm": 500,
-  "rate_limit_tpm": 2000000,
-  "custom_labels": {
-    "env": "production",
-    "team": "ml-platform",
-    "cost_center": "CC-002",
-    "product_line": "search"
+  "id": "msg_a1b2c3d4e5f6g7h8i9j0k1l2",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-sonnet-4-6",
+  "content": [{"type": "text", "text": "Python generators are..."}],
+  "stop_reason": "end_turn",
+  "usage": {"input_tokens": 22, "output_tokens": 287}
+}
+```
+
+**Using the Vertex AI Python SDK / google-genai (native Vertex format):**
+
+Apps already using the Vertex AI SDK or `google-genai` can route through the gateway by setting a custom endpoint. The gateway accepts the native Vertex AI `generateContent` format and returns a native Vertex response.
+
+```python
+from google import genai
+from google.genai import types
+import google.auth
+import google.auth.transport.requests
+
+def get_iap_token(audience: str) -> str:
+    credentials, _ = google.auth.default()
+    credentials.refresh(google.auth.transport.requests.Request())
+    return credentials.token
+
+GATEWAY_IP = "10.100.0.5"
+IAP_AUDIENCE = "YOUR_CLIENT_ID"
+PROJECT_ID = "your-gcp-project"
+REGION = "us-central1"
+
+# Point the GenAI client at the gateway instead of aiplatform.googleapis.com
+client = genai.Client(
+    vertexai=True,
+    project=PROJECT_ID,
+    location=REGION,
+    http_options=types.HttpOptions(
+        base_url=f"https://{GATEWAY_IP}",
+        headers={"x-goog-iap-jwt-assertion": get_iap_token(IAP_AUDIENCE)},
+    ),
+)
+
+response = client.models.generate_content(
+    model="gemini-2.5-pro",             # or any model in the caller's allowed list
+    contents="Write a SQL query to find the top 10 customers by revenue",
+    config=types.GenerateContentConfig(
+        system_instruction="You are a database expert.",
+        max_output_tokens=2048,
+    ),
+)
+print(response.text)
+```
+
+The gateway returns a native Vertex AI `generateContent` response:
+
+```json
+{
+  "candidates": [{
+    "content": {"role": "model", "parts": [{"text": "SELECT customer_id..."}]},
+    "finishReason": "STOP"
+  }],
+  "usageMetadata": {
+    "promptTokenCount": 18,
+    "candidatesTokenCount": 142,
+    "totalTokenCount": 160
   }
 }
 ```
 
-**`custom_labels` are the GCP billing integration:**
-Every chargeback log entry includes these labels as top-level fields. The BigQuery
-export table `ai_gateway.usage_events` lets platform teams query token usage by
-`cost_center`, `team`, or any other label — no additional billing infrastructure needed.
-
-```sql
--- Monthly token usage by cost center
-SELECT cost_center, SUM(total_tokens) AS tokens, COUNT(*) AS requests
-FROM `my-project.ai_gateway.usage_events`
-WHERE DATE(timestamp) BETWEEN '2026-04-01' AND '2026-04-30'
-GROUP BY cost_center ORDER BY tokens DESC;
-```
+> **Which format should I use?**
+> Use the format that matches your existing SDK. If you are writing a new application, OpenAI format gives the widest compatibility with tooling and libraries.
 
 ---
 
-## Customising the Classifier
+### Step 9 — Customize model routing
 
-Edit `service-extension/classifier_config.yaml` to add custom intents,
-few-shot examples, and model mappings for your domain:
+Edit `service-extension/classifier_config.yaml` to define custom intents and
+map them to models. This file controls how the gateway classifies prompts when
+no explicit model is requested.
+
+**Example: add a LEGAL_REVIEW intent**
 
 ```yaml
 intents:
-  LEGAL_REVIEW:
-    description: "Contract analysis, legal document review, compliance checks"
-    model: gemini-2.5-pro
-  CUSTOMER_SUPPORT:
-    description: "Customer Q&A, ticket summarisation, support responses"
-    model: gemini-2.5-flash
   CODE:
-    description: "Code generation, debugging, API design"
-    model: claude-sonnet-4-6
+    description: "Code generation, debugging, APIs, scripts, SQL"
+    model: gemini-2.5-pro
+  ANALYSIS:
+    description: "Data analysis, research, reasoning, reports"
+    model: gemini-2.5-pro
+  LEGAL_REVIEW:
+    description: "Contract review, compliance checks, legal document analysis"
+    model: claude-sonnet-4-6          # ← route legal tasks to Claude
+  CREATIVE:
+    description: "Writing, brainstorming, marketing copy"
+    model: gemini-2.5-flash
+  GENERAL:
+    description: "Q&A, summarization, translation"
+    model: gemini-2.5-flash
 
 few_shot_examples:
-  - user: "Review this NDA for unfavourable terms"
+  - user: "Review this NDA for unfavourable indemnification clauses"
     intent: LEGAL_REVIEW
-  - user: "Summarise this support ticket and suggest a response"
-    intent: CUSTOMER_SUPPORT
+  - user: "Does this clause comply with GDPR Article 17?"
+    intent: LEGAL_REVIEW
+  - user: "Write a Python function to parse JSON"
+    intent: CODE
 ```
 
-**Override at runtime** (no container rebuild):
+**Update at runtime** (no rebuild, no restart):
 
 ```bash
-gsutil cp my-config.yaml gs://my-bucket/classifier-config.yaml
-# Set CLASSIFIER_CONFIG_GCS_URI env var in Cloud Run or terraform.tfvars
+# Upload your config to GCS
+gsutil cp service-extension/classifier_config.yaml \
+    gs://YOUR_BUCKET/classifier-config.yaml
+
+# Set the env var on the Cloud Run service
+gcloud run services update ai-gateway-service-ext \
+    --region us-central1 \
+    --set-env-vars CLASSIFIER_CONFIG_GCS_URI=gs://YOUR_BUCKET/classifier-config.yaml
+```
+
+The service reads the new config on the next request — no downtime.
+
+---
+
+### Step 10 — View billing and usage
+
+All requests produce a chargeback log entry in Cloud Logging. Terraform exports
+these to BigQuery automatically.
+
+**Query token usage by cost center:**
+
+```sql
+SELECT
+    cost_center,
+    team,
+    model,
+    SUM(total_tokens)  AS total_tokens,
+    SUM(input_tokens)  AS input_tokens,
+    SUM(output_tokens) AS output_tokens,
+    COUNT(*)           AS request_count
+FROM `YOUR_PROJECT.ai_gateway.usage_events`
+WHERE DATE(timestamp) BETWEEN '2026-04-01' AND '2026-04-30'
+GROUP BY cost_center, team, model
+ORDER BY total_tokens DESC;
+```
+
+**Query per-app usage:**
+
+```sql
+SELECT
+    identity,
+    tenant_id,
+    SUM(total_tokens) AS tokens,
+    COUNT(*)          AS requests
+FROM `YOUR_PROJECT.ai_gateway.usage_events`
+WHERE DATE(timestamp) = CURRENT_DATE()
+GROUP BY identity, tenant_id
+ORDER BY tokens DESC;
 ```
 
 ---
 
-## Configuration Reference
+## Managing Access
 
-### Terraform Feature Flags
+### Update a caller's allowed models or rate limits
 
-| Variable | Default | Description |
-|---|---|---|
-| `iap_oauth_client_id` | `""` | IAP OAuth2 client ID |
-| `iap_oauth_client_secret` | `""` | IAP OAuth2 client secret |
-| `identity_auto_provision` | `false` | Auto-create default records for new callers |
-| `enable_redis` | `false` | Memorystore Redis rate limiting (vs Firestore) |
-| `enable_model_armor` | `false` | Model Armor content safety |
-| `model_armor_template_id` | `""` | Model Armor template name |
-| `create_vpc` | `true` | Create VPC; `false` + `vpc_id`/`subnet_id` to reuse |
-| `default_rate_limit_rpm` | `20` | Default RPM for auto-provisioned callers |
-| `default_rate_limit_tpm` | `100000` | Default TPM for auto-provisioned callers |
+Open [Firestore Console](https://console.cloud.google.com/firestore) → database `(default)` → collection `identities`.
 
-### IAP Identity Providers
+Find the document for the caller (document ID is the email with `@` replaced by `_at_` and `.` by `_`).
 
-| Provider | Setup |
-|---|---|
-| Google Workspace | Built-in — no external IDP configuration needed |
-| Okta | IAP External Identities → OIDC federation with Okta OIDC app |
-| Microsoft Entra ID | IAP External Identities → OIDC/OAuth2 with Entra app registration |
-| Service Accounts (M2M) | No additional setup — GCP service accounts work natively with IAP |
+Edit any field directly in the console. Changes take effect within 60 seconds (the identity cache TTL).
 
----
-
-## Observability
-
-### Cloud Logging
-
-Every request produces a structured entry in `ai-gateway-chargeback`:
-
-```json
-{
-  "tenant_id": "ml-platform",
-  "identity": "my-ai-app@my-project.iam.gserviceaccount.com",
-  "model": "gemini-2.5-pro",
-  "intent": "CODE",
-  "input_tokens": 512,
-  "output_tokens": 1024,
-  "total_tokens": 1536,
-  "timestamp": "2026-04-04T10:00:00Z",
-  "cost_center": "CC-002",
-  "team": "ml-platform",
-  "env": "production"
-}
-```
-
-### Cloud Monitoring
-
-Log-based metrics provisioned by Terraform:
-- `ai_gateway/request_count` — by `tenant_id`, `model`, `intent`
-
-### BigQuery
-
-Terraform exports `ai-gateway-chargeback` logs to `ai_gateway.usage_events`
-(partitioned by day). Query by any `custom_labels` field for billing analytics.
-
----
-
-## Model Armor (Content Safety)
-
-Enable with `enable_model_armor = true` in `terraform.tfvars`.
-
-Filters:
-- **RAI**: Dangerous content, hate speech, harassment, sexually explicit
-- **SDP**: PII / sensitive data detection
-- **Prompt injection / jailbreak**: Adversarial input detection
-- **Malicious URIs**: Known malicious link detection
-
-Behaviour:
-- Flagged prompt → `403 {"error": "Prompt blocked by content policy"}`
-- Flagged response → `200` with `[Response blocked by content policy]` placeholder (no 500)
-
----
-
-## Running Tests
+Or update via the CLI:
 
 ```bash
-# Unit tests — no GCP required
-pip install -r service-extension/requirements.txt pytest fakeredis
-pytest service-extension/tests/ -v
+# Increase rate limit for a service account
+python scripts/seed_identities.py \
+    --project YOUR_PROJECT_ID \
+    --identity my-ai-app@your-project.iam.gserviceaccount.com \
+    --tenant search-team \
+    --models "gemini-2.5-pro,gemini-2.5-flash,claude-sonnet-4-6,claude-opus-4-6" \
+    --rpm 500 \
+    --labels '{"env":"prod","cost_center":"CC-001","team":"search"}'
+```
 
-# End-to-end tests — requires deployed gateway
-export GATEWAY_URL=https://GATEWAY_IP
-export TEST_IAP_TOKEN=$(gcloud auth print-identity-token \
+### Disable a caller temporarily
+
+In Firestore, set `enabled = false` on the identity document. The caller receives
+`403 Access disabled` immediately (no cache — disabled status is always live).
+
+### Remove a caller
+
+Delete the identity document from Firestore. The caller will receive `403 Not registered`
+on their next request (after the 60-second cache TTL expires).
+
+---
+
+## Enabling Model Armor (Content Safety)
+
+Model Armor scans prompts before they reach the model and responses before they
+reach the caller. Blocked prompts return `403`. Blocked responses are replaced
+with a safe placeholder — the caller always gets a `200`.
+
+**Step 1 — Enable in Terraform:**
+
+```hcl
+# infra/terraform.tfvars
+enable_model_armor        = true
+model_armor_template_id   = "my-gateway-policy"
+```
+
+**Step 2 — Re-apply:**
+
+```bash
+cd infra && terraform apply
+```
+
+This creates a Model Armor template with the following filters enabled:
+- Dangerous content (HIGH and above)
+- Hate speech (HIGH and above)
+- Harassment (MEDIUM and above)
+- Sexually explicit content (HIGH and above)
+- PII / sensitive data detection
+- Prompt injection and jailbreak detection
+- Malicious URI detection
+
+**To customise filters**, edit `infra/modules/model-armor/main.tf` before applying.
+
+---
+
+## Enabling Redis for High-Scale Rate Limiting
+
+Firestore rate limiting works well up to ~1,000 RPM. For higher throughput:
+
+```hcl
+# infra/terraform.tfvars
+enable_redis         = true
+redis_memory_size_gb = 2   # adjust based on number of tenants
+```
+
+```bash
+cd infra && terraform apply
+```
+
+Terraform provisions a Memorystore Redis instance and updates the Service Extension
+environment variables automatically. No code changes needed.
+
+---
+
+## Troubleshooting
+
+### 401 Unauthenticated
+
+The request is missing the `x-goog-iap-jwt-assertion` header or the IAP token has expired.
+
+```bash
+# Refresh the token
+IAP_TOKEN=$(gcloud auth print-identity-token \
     --audiences=YOUR_IAP_CLIENT_ID --include-email)
-export GCP_PROJECT=your-project-id
-pytest tests/e2e/ -v --timeout=60
 ```
 
----
+Check that IAP is enabled on the backend service in [Cloud Console → IAP](https://console.cloud.google.com/security/iap).
 
-## Design Principles
+### 403 Not registered in gateway
 
-| Principle | Decision |
-|---|---|
-| **Low operational overhead** | Firestore serverless, Cloud Run serverless, `terraform apply` end-to-end; auto-provision mode removes manual onboarding friction |
-| **Reliability** | `fail_open=true` — callout down → requests pass through; 60s in-memory identity cache; Firestore multi-region |
-| **Low latency** | 60s identity cache (sub-ms after first hit); Flash Lite classification (3s timeout); singleton GenAI client |
-| **Scalability** | Cloud Run 0→1000 concurrent; Firestore auto-scales; Redis option for >10K RPM |
-| **Cost efficiency** | Cache reduces Firestore reads 60×; Flash Lite for classification; pay-per-request Cloud Run |
-| **Security** | IAP (Google-managed) at the ALB; JWT verified in callout; no credentials in Firestore; internal ALB — no public internet exposure |
+The caller's identity is not in the Firestore `identities` collection.
+
+```bash
+# Check if the identity exists
+gcloud firestore documents list \
+    --collection-id identities \
+    --project YOUR_PROJECT_ID
+
+# Provision the caller
+python scripts/seed_identities.py --project YOUR_PROJECT_ID \
+    --identity CALLER_EMAIL --tenant TEAM_NAME \
+    --models "gemini-2.5-flash" --rpm 50
+```
+
+### 403 Model not in allowed list
+
+The caller requested a model not in their `allowed_models`. Either update their
+identity record to include the model, or remove the explicit `model` field from
+the request and let the gateway route automatically.
+
+### 429 Rate limit exceeded
+
+The caller has exceeded their RPM or TPM limit. Options:
+1. Increase `rate_limit_rpm` / `rate_limit_tpm` in the caller's Firestore document
+2. Implement retry with exponential backoff in the calling application (`retry_after: 60`)
+
+### Service Extension logs
+
+```bash
+gcloud logging read \
+    'resource.type="cloud_run_revision" AND resource.labels.service_name="ai-gateway-service-ext"' \
+    --project YOUR_PROJECT_ID \
+    --limit 50 \
+    --format json | jq '.[] | {time: .timestamp, msg: .textPayload}'
+```
+
+### Chargeback logs
+
+```bash
+gcloud logging read \
+    'logName="projects/YOUR_PROJECT_ID/logs/ai-gateway-chargeback"' \
+    --project YOUR_PROJECT_ID \
+    --limit 10 \
+    --format json | jq '.[] | .jsonPayload'
+```
