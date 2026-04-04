@@ -147,7 +147,7 @@ http_gateway.py → GatewayHandler.do_POST
 
 ### Mode 2 — `GATEWAY_MODE=grpc` (production, via ALB Traffic Extension)
 
-The service extension runs a gRPC server implementing Envoy's **External Processor (ext_proc)** protocol (`service_callout.py`). The client still sends a normal HTTP POST to the ALB — they never touch gRPC. The ALB intercepts each request and makes two gRPC callouts to the service extension before responding to the client.
+The service extension runs a gRPC server implementing Envoy's **External Processor (ext_proc)** protocol (`service_callout.py`). The client still sends a normal HTTP POST to the ALB — they never touch gRPC. For each client request, the ALB opens **one gRPC bidirectional stream** to the service extension and sends two messages on it sequentially — one for the headers phase, one for the body phase. These are not two separate requests; they are two messages on the same stream.
 
 ```
 Client
@@ -160,28 +160,27 @@ IAP (Identity-Aware Proxy on the ALB)
   ▼
 Internal ALB (Envoy proxy)
   │
-  │  ┌── Traffic Extension — gRPC stream ──────────────────────────────────┐
+  │  ┌── One gRPC bidirectional stream per client request ─────────────────┐
   │  │                                                                      │
-  │  │  Callout A: REQUEST_HEADERS                                          │
+  │  │  Message 1 → ProcessingRequest { request_headers }                  │
   │  │    Envoy sends all HTTP headers to service_callout.py                │
   │  │    → on_request_headers()                                            │
   │  │        _detect_format(:path)          → "openai" | "anthropic" | "vertex"
   │  │        verify_iap_jwt(header)         → caller email                 │
   │  │        IdentityRegistry.lookup()      → policy from Firestore        │
-  │  │        returns HeaderMutation         → adds x-ai-gateway-tenant-id  │
-  │  │        OR ImmediateResponse(401/403)  → ALB sends this to client,    │
-  │  │                                         request stops here           │
+  │  │    ← ProcessingResponse: HeaderMutation (adds x-ai-gateway-tenant-id)│
+  │  │      OR ImmediateResponse(401/403) → stream closes, client gets error│
   │  │                                                                      │
-  │  │  Callout B: REQUEST_BODY                                             │
-  │  │    Envoy sends the request body to service_callout.py                │
+  │  │  Message 2 → ProcessingRequest { request_body }   (if not rejected) │
+  │  │    Envoy sends the request body on the same stream                   │
   │  │    → on_request_body()                                               │
   │  │        parse body per detected format                                │
   │  │        model permission check                                        │
   │  │        rate limit, Model Armor, Classifier, LLM call                 │
   │  │        chargeback log                                                │
-  │  │        returns ImmediateResponse(200, llm_response_bytes)            │
-  │  │        Envoy sends this as the HTTP response to the client           │
-  │  │        The ALB backend (service-ext NEG) is never reached for data   │
+  │  │    ← ImmediateResponse(200, llm_response_bytes) → stream closes      │
+  │  │      Envoy sends this as the HTTP response to the client             │
+  │  │      The ALB backend (service-ext NEG) is never reached for data     │
   │  └──────────────────────────────────────────────────────────────────────┘
   │
   ▼
