@@ -8,12 +8,12 @@ app serves as that backend — it only ever receives ALB health probes.
 import os
 from fastapi import FastAPI
 
-app = FastAPI(title="ISV Gateway Health Backend")
+app = FastAPI(title="AI Gateway Health Backend")
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "isv-gateway-health-backend"}
+    return {"status": "ok", "service": "ai-gateway-health-backend"}
 
 
 @app.get("/")

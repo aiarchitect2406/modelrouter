@@ -31,7 +31,7 @@ def test_from_env_returns_guard_when_enabled(monkeypatch):
     monkeypatch.setenv("ENABLE_MODEL_ARMOR", "true")
     monkeypatch.setenv("VERTEX_PROJECT", "my-project")
     monkeypatch.setenv("VERTEX_REGION", "us-central1")
-    monkeypatch.setenv("MODEL_ARMOR_TEMPLATE_ID", "isv-gateway-default")
+    monkeypatch.setenv("MODEL_ARMOR_TEMPLATE_ID", "ai-gateway-default")
 
     with patch("model_armor_guard.ModelArmorClient"), \
          patch("model_armor_guard.ClientOptions"):

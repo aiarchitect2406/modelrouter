@@ -2,8 +2,8 @@ variable "project_id"         { type = string }
 variable "backend_service_id" { type = string }
 
 resource "google_compute_security_policy" "waf" {
-  name        = "isv-gateway-waf"
-  description = "Cloud Armor WAF policy for ISV AI Gateway (external ALB)"
+  name        = "ai-gateway-waf"
+  description = "Cloud Armor WAF policy for AI Gateway (external ALB)"
 
   # Block known malicious IPs (Google Threat Intelligence)
   rule {

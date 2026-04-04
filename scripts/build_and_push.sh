@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build and push ISV Gateway Docker images to Artifact Registry.
+# Build and push AI Gateway Docker images to Artifact Registry.
 #
 # Usage:
 #   ./scripts/build_and_push.sh <PROJECT_ID> [REGION]
@@ -11,7 +11,7 @@ set -euo pipefail
 
 PROJECT_ID="${1:?Usage: $0 <PROJECT_ID> [REGION]}"
 REGION="${2:-us-central1}"
-REGISTRY="${REGION}-docker.pkg.dev/${PROJECT_ID}/isv-gateway"
+REGISTRY="${REGION}-docker.pkg.dev/${PROJECT_ID}/ai-gateway"
 
 echo "Building and pushing to: ${REGISTRY}"
 echo ""

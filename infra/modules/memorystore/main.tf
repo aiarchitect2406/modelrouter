@@ -5,7 +5,7 @@ variable "vpc_id"         { type = string }
 variable "subnet_id"      { type = string }
 
 resource "google_redis_instance" "rate_limiter" {
-  name           = "isv-gateway-redis"
+  name           = "ai-gateway-redis"
   tier           = "STANDARD_HA"
   memory_size_gb = var.memory_size_gb
   region         = var.region
@@ -15,7 +15,7 @@ resource "google_redis_instance" "rate_limiter" {
   connect_mode       = "PRIVATE_SERVICE_ACCESS"
 
   redis_version     = "REDIS_7_0"
-  display_name      = "ISV Gateway Rate Limiter"
+  display_name      = "AI Gateway Rate Limiter"
   reserved_ip_range = "10.9.0.0/29"
 }
 

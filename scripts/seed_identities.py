@@ -29,7 +29,7 @@ def _safe_id(email: str) -> str:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Provision IAP identities in the ISV Gateway Firestore registry"
+        description="Provision IAP identities in the AI Gateway Firestore registry"
     )
     parser.add_argument("--project", required=True, help="GCP project ID")
     parser.add_argument("--identity", required=True,

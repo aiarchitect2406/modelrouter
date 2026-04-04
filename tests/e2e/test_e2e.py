@@ -1,4 +1,4 @@
-"""End-to-end tests for the ISV AI Gateway.
+"""End-to-end tests for the AI Gateway.
 
 These tests validate the complete request path:
   Caller → ALB (IAP) → Service Extension → LLM → OpenAI response
@@ -215,7 +215,7 @@ def test_chargeback_logged_with_custom_labels(gateway_url, valid_headers, http):
     from google.cloud import logging as cloud_logging
     client = cloud_logging.Client(project=project)
     entries = list(client.list_entries(
-        filter_='logName="projects/{}/logs/isv-gateway-chargeback"'.format(project),
+        filter_='logName="projects/{}/logs/ai-gateway-chargeback"'.format(project),
         max_results=5,
         order_by=cloud_logging.DESCENDING,
     ))

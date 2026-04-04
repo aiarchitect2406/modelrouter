@@ -1,11 +1,17 @@
-"""Cloud Logging chargeback events with ISV-configurable custom labels.
+"""Cloud Logging chargeback events with configurable custom billing labels.
 
-Each LLM request produces one structured log entry in `isv-gateway-chargeback`.
-ISVs configure BigQuery export and log-based metrics in Terraform to build
-per-tenant, per-model, and per-cost-center billing dashboards.
+Each LLM request produces one structured log entry in `ai-gateway-chargeback`.
+Platform teams configure BigQuery export and log-based metrics in Terraform to
+build per-tenant, per-model, and per-cost-center billing dashboards.
 
-Custom labels (from Firestore identity registry) are flattened into the log
-entry so they appear as queryable fields in Cloud Logging and BigQuery.
+Custom labels (from the Firestore identity registry) are flattened into the log
+entry so they appear as queryable first-class fields in Cloud Logging and BigQuery.
+
+GCP billing connection:
+    The custom_labels in each identity record (e.g. cost_center, team, env)
+    correspond to GCP billing labels / resource labels. Platform teams configure
+    BigQuery export of these logs and query by cost_center to produce per-team
+    billing reports — without any additional billing infrastructure.
 """
 
 import logging
@@ -19,7 +25,7 @@ from google.cloud.logging import Resource
 
 logger = logging.getLogger(__name__)
 
-_LOG_NAME = "isv-gateway-chargeback"
+_LOG_NAME = "ai-gateway-chargeback"
 
 
 class ChargebackLogger:
@@ -44,13 +50,15 @@ class ChargebackLogger:
         """Write a chargeback event to Cloud Logging.
 
         Args:
-            tenant_id: ISV tenant identifier from the identity registry.
-            identity: IAP email / service-account email of the caller.
+            tenant_id: Tenant/team identifier from the identity registry.
+            identity: IAP caller email (user or service account).
             model: Gateway model ID (e.g. "gemini-2.5-pro").
             intent: Classified intent or "EXPLICIT" for direct model requests.
-            usage: GenAI SDK usage_metadata object with token counts.
-            custom_labels: ISV-defined key-value pairs from identity registry
-                           (e.g. {"env": "prod", "cost_center": "CC-001"}).
+            usage: GenAI SDK usage_metadata with token counts.
+            custom_labels: Platform-defined key-value pairs from the identity
+                           registry (e.g. {"cost_center": "CC-001", "team": "search"}).
+                           These map to GCP billing labels and appear as queryable
+                           fields in the BigQuery usage_events table.
         """
         input_tokens = getattr(usage, "prompt_token_count", 0) or 0
         output_tokens = getattr(usage, "candidates_token_count", 0) or 0
@@ -68,8 +76,9 @@ class ChargebackLogger:
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "request_id": str(uuid.uuid4()),
         }
-        # Merge ISV-defined custom labels into the top-level entry so they
-        # are queryable as first-class fields in Cloud Logging and BigQuery.
+        # Merge platform-defined custom labels at the top level so they appear
+        # as first-class fields in Cloud Logging and BigQuery.
+        # Example: {"cost_center": "CC-001", "team": "search", "env": "prod"}
         entry.update(custom_labels)
 
         try:
@@ -78,11 +87,11 @@ class ChargebackLogger:
                 labels={
                     "project_id": self._project,
                     "location": self._region,
-                    "service_name": "isv-gateway",
+                    "service_name": "ai-gateway",
                     "revision_name": os.environ.get("K_REVISION", ""),
                 },
             )
             self._cloud_logger.log_struct(entry, resource=resource, severity="INFO")
         except Exception as exc:
-            # Log locally but never block the response on a logging failure
+            # Never block the response on a logging failure
             logger.error("Chargeback logging failed: %s", exc)

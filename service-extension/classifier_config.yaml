@@ -1,4 +1,4 @@
-# ISV AI Gateway — Classifier Configuration
+# AI Gateway — Classifier Configuration
 #
 # This file controls intent classification and model routing.
 # Override at runtime (no container rebuild): set env var

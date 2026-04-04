@@ -32,14 +32,14 @@ jobs:
 
       - name: Build and push Service Extension
         run: |
-          IMAGE="${{ env.REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/isv-gateway/service-extension:${{ github.sha }}"
+          IMAGE="${{ env.REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/ai-gateway/service-extension:${{ github.sha }}"
           docker build --platform linux/amd64 -t "${IMAGE}" ./service-extension
           docker push "${IMAGE}"
           echo "SERVICE_EXT_IMAGE=${IMAGE}" >> $GITHUB_ENV
 
       - name: Build and push Health Backend
         run: |
-          IMAGE="${{ env.REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/isv-gateway/health-backend:${{ github.sha }}"
+          IMAGE="${{ env.REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/ai-gateway/health-backend:${{ github.sha }}"
           docker build --platform linux/amd64 -t "${IMAGE}" ./health-backend
           docker push "${IMAGE}"
           echo "HEALTH_BACKEND_IMAGE=${IMAGE}" >> $GITHUB_ENV

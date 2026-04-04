@@ -1,15 +1,6 @@
-# ── ALB type ──────────────────────────────────────────────────────────────────
-variable "alb_type" {
-  type        = string
-  default     = "external"
-  description = "\"external\" (internet-facing, IAP-protected) or \"internal\" (same-VPC only)"
-  validation {
-    condition     = contains(["internal", "external"], var.alb_type)
-    error_message = "alb_type must be \"internal\" or \"external\""
-  }
-}
-
 # ── IAP (Identity-Aware Proxy) ─────────────────────────────────────────────────
+# IAP authenticates all callers at the internal ALB before requests reach the
+# gateway. Works for both human callers and machine-to-machine service accounts.
 variable "iap_oauth_client_id" {
   type        = string
   default     = ""
@@ -20,16 +11,10 @@ variable "iap_oauth_client_secret" {
   type        = string
   default     = ""
   sensitive   = true
-  description = "OAuth2 client secret for IAP. Recommend storing in Secret Manager."
+  description = "OAuth2 client secret for IAP. Store in Secret Manager for production."
 }
 
 # ── Feature flags ──────────────────────────────────────────────────────────────
-variable "enable_cloud_armor" {
-  type        = bool
-  default     = false
-  description = "Attach Cloud Armor WAF policy (only applies when alb_type=external)"
-}
-
 variable "enable_redis" {
   type        = bool
   default     = false
@@ -48,11 +33,19 @@ variable "model_armor_template_id" {
   description = "Model Armor template short name (required when enable_model_armor=true)"
 }
 
+variable "identity_auto_provision" {
+  type        = bool
+  default     = false
+  description = "Auto-create default access records for any IAP-authenticated caller not yet in the registry. When false, callers must be explicitly provisioned via seed_identities.py."
+}
+
 # ── Networking ─────────────────────────────────────────────────────────────────
+# The gateway is always deployed on an internal ALB. Traffic originates from
+# upstream AI apps and agentic workflows inside the same VPC or connected network.
 variable "create_vpc" {
   type        = bool
   default     = true
-  description = "Create a dedicated VPC. Set false and provide vpc_id/subnet_id to bring your own."
+  description = "Create a dedicated VPC. Set false and provide vpc_id/subnet_id to reuse existing."
 }
 
 variable "vpc_id" {
@@ -70,7 +63,7 @@ variable "subnet_id" {
 variable "proxy_subnet_cidr" {
   type        = string
   default     = "10.100.0.0/24"
-  description = "CIDR for the proxy-only subnet (required for internal Envoy-based ALB)"
+  description = "CIDR for the proxy-only subnet (required by internal Envoy-based ALB)"
 }
 
 variable "vpc_connector_cidr" {
@@ -91,12 +84,6 @@ variable "region" {
   description = "GCP region for all resources"
 }
 
-variable "domain_name" {
-  type        = string
-  default     = ""
-  description = "Custom domain for managed SSL certificate (external ALB only)"
-}
-
 # ── Container images ───────────────────────────────────────────────────────────
 variable "service_ext_image" {
   type        = string
@@ -111,14 +98,20 @@ variable "health_backend_image" {
 # ── Gateway configuration ──────────────────────────────────────────────────────
 variable "default_rate_limit_rpm" {
   type        = number
-  default     = 100
-  description = "Default requests-per-minute limit (overridden per identity in Firestore)"
+  default     = 20
+  description = "Default RPM for auto-provisioned identities (overridden per identity in Firestore)"
+}
+
+variable "default_rate_limit_tpm" {
+  type        = number
+  default     = 100000
+  description = "Default TPM for auto-provisioned identities"
 }
 
 variable "classifier_config_gcs_uri" {
   type        = string
   default     = ""
-  description = "GCS URI of custom classifier_config.yaml (e.g. gs://bucket/config.yaml). Empty = bundled default."
+  description = "GCS URI of a custom classifier_config.yaml (e.g. gs://bucket/config.yaml). Empty = bundled default."
 }
 
 variable "redis_memory_size_gb" {
@@ -130,5 +123,5 @@ variable "redis_memory_size_gb" {
 variable "extension_timeout_seconds" {
   type        = number
   default     = 15
-  description = "Maximum time allowed for the callout to complete (classification + LLM call)"
+  description = "Maximum time for the callout to complete (classification + LLM call)"
 }

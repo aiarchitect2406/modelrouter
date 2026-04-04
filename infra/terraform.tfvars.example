@@ -1,39 +1,44 @@
-# ISV AI Gateway — Terraform Variables Example
+# AI Gateway — Terraform Variables
 # Copy to terraform.tfvars and fill in your values.
 # terraform.tfvars is gitignored — never commit real secrets.
 
-project_id            = "my-isv-gcp-project"
+project_id            = "my-gcp-project"
 region                = "us-central1"
-service_ext_image     = "us-central1-docker.pkg.dev/my-isv-gcp-project/isv-gateway/service-extension:latest"
-health_backend_image  = "us-central1-docker.pkg.dev/my-isv-gcp-project/isv-gateway/health-backend:latest"
+service_ext_image     = "us-central1-docker.pkg.dev/my-gcp-project/ai-gateway/service-extension:latest"
+health_backend_image  = "us-central1-docker.pkg.dev/my-gcp-project/ai-gateway/health-backend:latest"
 
-# ── Traffic type ─────────────────────────────────────────────────────────────────
-# "external" → internet-accessible, IAP-protected (recommended for SaaS + employee apps)
-# "internal" → same-VPC only (for fully private deployments)
-alb_type = "external"
-
-# ── Identity-Aware Proxy (IAP) ────────────────────────────────────────────────────
-# Step 1: Create OAuth2 credentials at https://console.cloud.google.com/apis/credentials
-# Step 2: Configure external identity providers (Okta / Microsoft Entra) in IAP console
-# Step 3: Fill in the OAuth2 client ID and secret below
+# ── IAP (Identity-Aware Proxy) ────────────────────────────────────────────────
+# IAP authenticates all callers at the internal ALB.
+# Works for:
+#   - Human callers (interactive apps) via Okta / Microsoft Entra ID OIDC federation
+#   - Machine-to-machine / agentic workflows via Google Service Accounts
+#
+# Step 1: Create OAuth client at https://console.cloud.google.com/apis/credentials
+# Step 2: Configure external IDP (Okta/Entra) in IAP console if needed
 iap_oauth_client_id     = "123456789-abc.apps.googleusercontent.com"
-iap_oauth_client_secret = "GOCSPX-..."   # Use Secret Manager in production
+iap_oauth_client_secret = "GOCSPX-..."   # use Secret Manager in production
 
-# ── Optional features ─────────────────────────────────────────────────────────────
-enable_cloud_armor   = false   # true to enable WAF (external ALB only)
-enable_redis         = false   # true for >10K RPM workloads (provisions Memorystore)
+# ── Identity onboarding ───────────────────────────────────────────────────────
+# false (default): platform team explicitly provisions each caller in Firestore
+#                  using seed_identities.py (full control over access and limits)
+# true:            any IAP-authenticated caller gets default limits automatically
+#                  on first request (frictionless onboarding; override in Firestore)
+identity_auto_provision = false
+
+# ── Feature flags ─────────────────────────────────────────────────────────────
+enable_redis         = false   # true for >10K RPM (provisions Memorystore Redis)
 enable_model_armor   = false   # true to enable RAI/PII/jailbreak content filtering
-# model_armor_template_id = "isv-gateway-default"  # required if enable_model_armor=true
+# model_armor_template_id = "ai-gateway-default"  # required if enable_model_armor=true
 
-# ── Networking ────────────────────────────────────────────────────────────────────
-create_vpc = true   # false → bring your own VPC (set vpc_id and subnet_id below)
-# vpc_id    = "projects/my-project/global/networks/my-existing-vpc"
+# ── Rate limits (for auto-provisioned identities) ─────────────────────────────
+default_rate_limit_rpm = 20
+default_rate_limit_tpm = 100000
+
+# ── Networking ────────────────────────────────────────────────────────────────
+create_vpc = true   # false + set vpc_id/subnet_id to reuse an existing VPC
+# vpc_id    = "projects/my-project/global/networks/my-vpc"
 # subnet_id = "projects/my-project/regions/us-central1/subnetworks/my-subnet"
 
-# ── Gateway settings ──────────────────────────────────────────────────────────────
-default_rate_limit_rpm    = 100     # per-identity default; override in Firestore registry
-classifier_config_gcs_uri = ""      # or "gs://my-bucket/my-classifier-config.yaml"
+# ── Gateway settings ──────────────────────────────────────────────────────────
+classifier_config_gcs_uri = ""      # or "gs://my-bucket/classifier-config.yaml"
 extension_timeout_seconds = 15      # max time for classification + LLM call
-
-# ── External ALB only ─────────────────────────────────────────────────────────────
-# domain_name = "gateway.my-company.com"  # for managed SSL certificate

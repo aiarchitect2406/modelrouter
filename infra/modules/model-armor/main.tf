@@ -4,7 +4,7 @@ variable "model_armor_template_id" { type = string }
 variable "vpc_id"                  { type = string }
 variable "subnet_id"               { type = string }
 
-# Model Armor template with ISV-recommended content filters
+# Model Armor template with platform-recommended content filters
 resource "google_model_armor_template" "gateway" {
   provider    = google-beta
   project     = var.project_id
