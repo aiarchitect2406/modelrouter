@@ -1,0 +1,129 @@
+# ISV AI Gateway — Classifier Configuration
+#
+# This file controls intent classification and model routing.
+# Override at runtime (no container rebuild): set env var
+#   CLASSIFIER_CONFIG_GCS_URI=gs://your-bucket/your-config.yaml
+#
+# ISVs can:
+#   - Add/remove intents with custom descriptions
+#   - Map each intent to a specific model from the catalog
+#   - Provide few-shot examples to tune classification accuracy
+#   - Restrict the active model set via Firestore identity registry (allowed_models)
+
+model_catalog:
+  # ── Google Gemini ─────────────────────────────────────────────────────────
+  gemini-2.5-pro:
+    publisher: google
+    vertex_model: gemini-2.5-pro
+    description: "Most capable Google model; complex reasoning, code, multimodal"
+  gemini-2.5-flash:
+    publisher: google
+    vertex_model: gemini-2.5-flash
+    description: "Fast and cost-efficient; high-throughput workloads"
+  gemini-2.5-flash-lite:
+    publisher: google
+    vertex_model: gemini-2.5-flash-lite
+    description: "Ultra-fast classification and simple tasks"
+
+  # ── Anthropic Claude (via Vertex Model Garden) ────────────────────────────
+  claude-sonnet-4-6:
+    publisher: anthropic
+    vertex_model: claude-sonnet-4@20250514
+    description: "Anthropic's balanced model; strong reasoning and coding"
+  claude-opus-4-6:
+    publisher: anthropic
+    vertex_model: claude-opus-4@20250514
+    description: "Anthropic's most capable model; complex multi-step tasks"
+  claude-haiku-4-5:
+    publisher: anthropic
+    vertex_model: claude-haiku-4-5@20251001
+    description: "Anthropic's fastest model; classification, extraction, Q&A"
+
+  # ── Meta Llama (via Vertex MaaS) ─────────────────────────────────────────
+  llama-4-maverick:
+    publisher: meta
+    vertex_model: llama-4-maverick-instruct-maas
+    description: "Meta's large multimodal model; strong open-model performance"
+  llama-4-scout:
+    publisher: meta
+    vertex_model: llama-4-scout-instruct-maas
+    description: "Meta's efficient model; long context, cost-effective"
+  llama-3.3-70b:
+    publisher: meta
+    vertex_model: llama-3.3-70b-instruct-maas
+    description: "Meta Llama 3.3 70B; general purpose open model"
+
+  # ── Mistral (via Vertex MaaS) ─────────────────────────────────────────────
+  mistral-medium-3:
+    publisher: mistral
+    vertex_model: mistral-medium-2505
+    description: "Mistral's frontier model; strong multilingual and code"
+  mistral-small-3-1:
+    publisher: mistral
+    vertex_model: mistral-small-2503
+    description: "Mistral's efficient model; fast inference, lower cost"
+
+# ── Intent definitions ───────────────────────────────────────────────────────
+# Each intent maps a class of user requests to a preferred model.
+# The classifier selects from `allowed_models` in the identity registry;
+# if the intent's preferred model is not in the allowed list, the first
+# allowed model is used as fallback.
+intents:
+  CODE:
+    description: "Programming, debugging, code generation, scripts, APIs, SQL"
+    model: gemini-2.5-pro
+  ANALYSIS:
+    description: "Data analysis, research, reasoning, math, science, reports"
+    model: gemini-2.5-pro
+  CREATIVE:
+    description: "Creative writing, brainstorming, storytelling, marketing copy"
+    model: gemini-2.5-flash
+  GENERAL:
+    description: "General Q&A, summarization, translation, simple lookup"
+    model: gemini-2.5-flash
+
+# ── Few-shot examples ────────────────────────────────────────────────────────
+# Add more examples to improve classification accuracy for your domain.
+few_shot_examples:
+  - user: "Write a Python function to find all prime numbers up to N using a sieve"
+    intent: CODE
+  - user: "Debug this Go panic: index out of range [3] with length 3"
+    intent: CODE
+  - user: "Generate a SQL query to find customers who ordered more than 5 times this month"
+    intent: CODE
+  - user: "Analyze this CSV sales data and identify seasonal trends"
+    intent: ANALYSIS
+  - user: "What are the main trade-offs between PostgreSQL and MongoDB for this use case?"
+    intent: ANALYSIS
+  - user: "Compare the performance characteristics of these two algorithms"
+    intent: ANALYSIS
+  - user: "Write a compelling LinkedIn post announcing our new AI product launch"
+    intent: CREATIVE
+  - user: "Brainstorm 10 names for a B2B SaaS product that helps HR teams"
+    intent: CREATIVE
+  - user: "Write a product description for our enterprise data platform"
+    intent: CREATIVE
+  - user: "Summarize this document in 3 bullet points"
+    intent: GENERAL
+  - user: "Translate the following text to French"
+    intent: GENERAL
+  - user: "What is the capital of Germany?"
+    intent: GENERAL
+
+# ── System prompt template ────────────────────────────────────────────────────
+# Variables: {intent_list}, {intent_descriptions}, {few_shot_block}
+system_prompt_template: |
+  You are a routing classifier for an AI gateway.
+  Classify the user message into exactly one intent: {intent_list}.
+
+  Intent definitions:
+  {intent_descriptions}
+
+  Examples:
+  {few_shot_block}
+
+  Return ONLY strict JSON with no explanation: {{"intent": "INTENT_NAME"}}
+
+default_intent: GENERAL
+classification_model: gemini-2.5-flash-lite
+classification_timeout_seconds: 3

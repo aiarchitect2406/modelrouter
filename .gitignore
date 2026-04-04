@@ -1,0 +1,35 @@
+# Claude Code local files
+.claude/
+
+# Local docs (pre-sales / internal only)
+docs/
+*.pdf
+*.html
+
+# Terraform state and secrets
+*.tfstate
+*.tfstate.backup
+*.tfvars
+!terraform.tfvars.example
+.terraform/
+.terraform.lock.hcl
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+
+# Docker
+*.tar
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db

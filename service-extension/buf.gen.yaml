@@ -1,0 +1,7 @@
+version: v1
+plugins:
+  - plugin: python
+    out: protodef
+  - plugin: grpc-python
+    out: protodef
+    opt: grpc_tools
