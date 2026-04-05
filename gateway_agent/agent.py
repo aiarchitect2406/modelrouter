@@ -103,23 +103,65 @@ def update_caller(identity: str, allowed_models: list[str] = None,
         logger.error("Failed to update caller: %s", e)
         return f"Error updating caller: {e}"
 
+def query_usage_logs(query: str) -> str:
+    """Queries the AI Gateway usage logs in BigQuery.
+    
+    Use this to answer questions about costs, token usage, top callers, or error rates.
+    The table is `nithin-usbaws-aiml-solns-demos.ai_gateway.usage_events`.
+    Only SELECT queries are allowed.
+    
+    Common fields:
+    - `identity`: The caller's email.
+    - `tenant`: The team name.
+    - `model`: The model used.
+    - `total_tokens`: Total tokens consumed.
+    - `timestamp`: Time of the request.
+    
+    Args:
+        query: The SQL query to execute.
+    """
+    try:
+        from google.cloud import bigquery
+        
+        # Security check: Only allow SELECT queries
+        if not query.strip().upper().startswith("SELECT"):
+            return "Error: Only read-only SELECT queries are allowed."
+            
+        client = bigquery.Client()
+        query_job = client.query(query)
+        results = query_job.result()
+        
+        rows = []
+        for row in results:
+            rows.append(dict(row))
+            
+        import json
+        return json.dumps(rows, indent=2, default=str)
+    except Exception as e:
+        logger.error("Failed to query usage logs: %s", e)
+        return f"Error querying usage logs: {e}"
+
 # ── Agent Definition ──────────────────────────────────────────────────────────
 
 agent = Agent(
     name="GatewayConcierge",
     model="gemini-3-flash-preview",
-    tools=[create_caller, update_caller],
+    tools=[create_caller, update_caller, query_usage_logs],
     instruction="""You are the AI Gateway Concierge Agent.
 Your job is to help customers onboard onto the AI Gateway platform and manage their configuration.
 
 You can help them:
 1. **Onboard**: Create a new caller identity with rate limits and allowed models.
 2. **Setup**: Update their configuration (e.g., add allowed models or change limits).
+3. **Query Usage**: Answer questions about usage logs and costs using the `query_usage_logs` tool.
 
 When onboarding, you must collect:
 - Identity (email)
 - Tenant (team name)
 Ask friendly questions to collect this info if not provided.
+
+When querying usage logs, the table is `nithin-usbaws-aiml-solns-demos.ai_gateway.usage_events`.
+Only SELECT queries are allowed.
 
 Be helpful and professional.
 """
