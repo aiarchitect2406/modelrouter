@@ -20,6 +20,7 @@ Endpoints:
 
 import json
 import logging
+import re
 import os
 import sys
 import threading
@@ -32,7 +33,26 @@ from classifier import Classifier
 from llm_client import LLMClient, parse_anthropic_request, parse_vertex_request
 from model_armor_guard import ModelArmorGuard
 from chargeback import ChargebackLogger
-from service_callout import _detect_format   # reuse format detection
+from semantic_cache import SemanticCache
+_VERTEX_MODEL_RE = re.compile(r"/models/([^/:]+):generateContent")
+
+def _detect_format(path: str) -> tuple[str, str | None]:
+    """Detect request format from URL path.
+
+    Returns (format, path_model) where format is one of:
+      "openai"     — POST /v1/chat/completions
+      "anthropic"  — POST /v1/messages
+      "vertex"     — POST /v1/projects/.../models/{model}:generateContent
+
+    path_model is only set for the "vertex" format (model name from the URL).
+    """
+    if path == "/v1/messages" or path.startswith("/v1/messages?"):
+        return "anthropic", None
+    m = _VERTEX_MODEL_RE.search(path)
+    if m:
+        return "vertex", m.group(1)
+    # Default: OpenAI ChatCompletion format
+    return "openai", None
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -50,11 +70,12 @@ _classifier: Classifier = None
 _llm: LLMClient = None
 _chargeback: ChargebackLogger = None
 _armor: ModelArmorGuard = None
+_cache: SemanticCache = None
 _lock = threading.Lock()
 
 
 def _init_singletons():
-    global _registry, _limiter, _classifier, _llm, _chargeback, _armor
+    global _registry, _limiter, _classifier, _llm, _chargeback, _armor, _cache
     with _lock:
         if _registry is None:
             _registry = IdentityRegistry()
@@ -63,6 +84,7 @@ def _init_singletons():
             _llm = LLMClient(PROJECT, REGION)
             _chargeback = ChargebackLogger()
             _armor = ModelArmorGuard.from_env()
+            _cache = SemanticCache(PROJECT, REGION)
             logger.info("HTTP gateway singletons initialised (project=%s, region=%s)", PROJECT, REGION)
 
 
@@ -222,41 +244,61 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             return
         else:
-            try:
-                response = _llm.call(model_id, messages, max_tokens)
-            except Exception as exc:
-                logger.warning("LLM call failed for model=%s: %s. Trying fallback...", model_id, exc)
-                fallback_model = None
-                for m in allowed_models:
-                    if m != model_id:
-                        fallback_model = m
-                        break
-                if fallback_model:
-                    logger.info("Using fallback model: %s", fallback_model)
-                    try:
-                        response = _llm.call(fallback_model, messages, max_tokens)
-                        model_id = fallback_model # update model_id for logging/response
-                    except Exception as exc2:
-                         self.send_response_body(502, json.dumps({"error": f"LLM backend error (fallback failed): {exc2}"}).encode())
-                         return
-                else:
-                    self.send_response_body(502, json.dumps({"error": f"LLM backend error: {exc}"}).encode())
-                    return
-
-            # --- Model Armor: check response ---
-            response_text = response.text
+            # --- Semantic Cache Lookup ---
+            prompt_text = ""
+            for m in reversed(messages):
+                if m.get("role") == "user":
+                    prompt_text = m.get("content")
+                    break
+            
+            cached_response = None
+            if _cache and prompt_text:
+                cached_response = _cache.lookup(prompt_text)
+                
+            if cached_response:
+                response = None
+                response_text = cached_response
+                logger.info("Serving from semantic cache")
+            else:
+                try:
+                    response = _llm.call(model_id, messages, max_tokens)
+                    response_text = _llm.get_response_text(response)
+                    if _cache and prompt_text and response_text:
+                        _cache.store(prompt_text, response_text)
+                except Exception as exc:
+                    logger.warning("LLM call failed for model=%s: %s. Trying fallback...", model_id, exc)
+                    fallback_model = None
+                    for m in allowed_models:
+                        if m != model_id:
+                            fallback_model = m
+                            break
+                    if fallback_model:
+                        logger.info("Using fallback model: %s", fallback_model)
+                        try:
+                            response = _llm.call(fallback_model, messages, max_tokens)
+                            model_id = fallback_model # update model_id for logging/response
+                            response_text = _llm.get_response_text(response)
+                            if _cache and prompt_text and response_text:
+                                _cache.store(prompt_text, response_text)
+                        except Exception as exc2:
+                             self.send_response_body(502, json.dumps({"error": f"LLM backend error (fallback failed): {exc2}"}).encode())
+                             return
+                    else:
+                        self.send_response_body(502, json.dumps({"error": f"LLM backend error: {exc}"}).encode())
+                        return
             if _armor:
                 safe, _ = _armor.check_response(response_text)
                 if not safe:
                     response_text = "[Response blocked by content policy]"
 
             # --- Chargeback log ---
+            usage_dict = _llm.get_response_usage(response)
             _chargeback.log(
                 tenant_id=idd["tenant_id"],
                 identity=idd.get("identity", "unknown"),
                 model=model_id,
                 intent=intent,
-                usage=response.usage_metadata,
+                usage=usage_dict,
                 custom_labels=idd.get("custom_labels", {}),
             )
 

@@ -16,8 +16,12 @@ from typing import Optional
 import yaml
 from google import genai
 from google.genai.types import GenerateContentConfig
+from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
+
+class IntentResponse(BaseModel):
+    intent: str
 
 
 def _load_config() -> dict:
@@ -105,13 +109,11 @@ class Classifier:
                     system_instruction=system_prompt,
                     max_output_tokens=32,
                     temperature=0.0,
+                    response_mime_type="application/json",
+                    response_schema=IntentResponse,
                 ),
             )
-            raw = response.text.strip()
-            # Strip markdown code fences if present
-            if raw.startswith("```"):
-                raw = raw.split("```")[1].lstrip("json").strip()
-            parsed = json.loads(raw)
+            parsed = json.loads(response.text)
             intent = parsed.get("intent", self._default_intent).upper()
             if intent not in self._intents:
                 intent = self._default_intent

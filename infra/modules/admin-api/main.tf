@@ -1,6 +1,9 @@
 variable "project_id"    { type = string }
 variable "region"        { type = string }
-variable "admin_api_key" { type = string; sensitive = true }
+variable "admin_api_key" {
+  type      = string
+  sensitive = true
+}
 
 # ── Service account for the Cloud Function ─────────────────────────────────────
 resource "google_service_account" "admin_api" {

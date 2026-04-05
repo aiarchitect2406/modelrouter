@@ -104,13 +104,7 @@ def test_classify_falls_back_when_preferred_model_not_allowed(classifier):
     assert model_id == "gemini-2.5-flash"
 
 
-def test_classify_strips_markdown_code_fences(classifier):
-    """Classifier should handle responses wrapped in markdown code blocks."""
-    classifier._mock_genai.models.generate_content.return_value = (
-        _mock_genai_response('```json\n{"intent": "CODE"}\n```')
-    )
-    intent, _ = classifier.classify("Write code", ["gemini-2.5-pro"])
-    assert intent == "CODE"
+
 
 
 def test_classify_unknown_intent_falls_back_to_default(classifier):

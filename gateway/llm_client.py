@@ -22,6 +22,7 @@ import uuid
 import yaml
 from google import genai
 from google.genai.types import Content, GenerateContentConfig, Part
+from anthropic import AnthropicVertex
 
 logger = logging.getLogger(__name__)
 
@@ -153,6 +154,7 @@ class LLMClient:
 
     def __init__(self, project: str, region: str):
         self._client = genai.Client(vertexai=True, project=project, location=region)
+        self._anthropic_client = AnthropicVertex(region=region, project_id=project)
         self._catalog = _load_model_catalog()
 
     def call(self, model_id: str, openai_messages: list[dict],
@@ -181,14 +183,14 @@ class LLMClient:
             )
         elif publisher == "anthropic":
             msgs, system = _openai_to_anthropic(openai_messages)
-            return self._client.models.generate_content(
-                model=vertex_model,
-                contents=msgs,
-                config=GenerateContentConfig(
-                    system_instruction=system if system else None,
-                    max_output_tokens=max_tokens,
-                ),
-            )
+            kwargs = {
+                "model": model_id,
+                "messages": msgs,
+                "max_tokens": max_tokens,
+            }
+            if system:
+                kwargs["system"] = [{"type": "text", "text": system}]
+            return self._anthropic_client.messages.create(**kwargs)
         else:
             # Meta Llama and Mistral: Vertex MaaS accepts OpenAI-compatible format
             return self._client.models.generate_content(
@@ -219,14 +221,14 @@ class LLMClient:
             )
         elif publisher == "anthropic":
             msgs, system = _openai_to_anthropic(openai_messages)
-            return self._client.models.generate_content_stream(
-                model=vertex_model,
-                contents=msgs,
-                config=GenerateContentConfig(
-                    system_instruction=system if system else None,
-                    max_output_tokens=max_tokens,
-                ),
-            )
+            kwargs = {
+                "model": model_id,
+                "messages": msgs,
+                "max_tokens": max_tokens,
+            }
+            if system:
+                kwargs["system"] = [{"type": "text", "text": system}]
+            return self._anthropic_client.messages.stream(**kwargs)
         else:
             return self._client.models.generate_content_stream(
                 model=vertex_model,
@@ -234,13 +236,40 @@ class LLMClient:
                 config=GenerateContentConfig(max_output_tokens=max_tokens),
             )
 
+    def get_response_text(self, response) -> str:
+        if response is None:
+            return ""
+        if hasattr(response, 'text'):
+            return response.text
+        return response.content[0].text
+
+    def get_response_usage(self, response) -> dict:
+        if response is None:
+            return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        if hasattr(response, 'usage_metadata'):
+            usage = response.usage_metadata
+            return {
+                "prompt_tokens": getattr(usage, "prompt_token_count", 0) or 0,
+                "completion_tokens": getattr(usage, "candidates_token_count", 0) or 0,
+                "total_tokens": getattr(usage, "total_token_count", 0) or 0,
+            }
+        return {
+            "prompt_tokens": response.usage.input_tokens,
+            "completion_tokens": response.usage.output_tokens,
+            "total_tokens": response.usage.input_tokens + response.usage.output_tokens,
+        }
+
     # ── Response formatters ──────────────────────────────────────────────────
 
     def to_openai_format(self, response, model_id: str,
                           override_text: str = None) -> bytes:
         """OpenAI ChatCompletion response — for POST /v1/chat/completions callers."""
-        text = override_text if override_text is not None else response.text
-        usage = response.usage_metadata
+        text = override_text if override_text is not None else self.get_response_text(response)
+        usage = self.get_response_usage(response)
+        prompt_tokens = usage["prompt_tokens"]
+        completion_tokens = usage["completion_tokens"]
+        total_tokens = usage["total_tokens"]
+
         return json.dumps({
             "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
             "object": "chat.completion",
@@ -254,9 +283,9 @@ class LLMClient:
                 }
             ],
             "usage": {
-                "prompt_tokens": getattr(usage, "prompt_token_count", 0) or 0,
-                "completion_tokens": getattr(usage, "candidates_token_count", 0) or 0,
-                "total_tokens": getattr(usage, "total_token_count", 0) or 0,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": total_tokens,
             },
         }).encode()
 
@@ -290,8 +319,8 @@ class LLMClient:
         Anthropic Python SDK and other Anthropic-format callers get a native
         response without any client-side changes.
         """
-        text = override_text if override_text is not None else response.text
-        usage = response.usage_metadata
+        text = override_text if override_text is not None else self.get_response_text(response)
+        usage = self.get_response_usage(response)
         return json.dumps({
             "id": f"msg_{uuid.uuid4().hex[:24]}",
             "type": "message",
@@ -301,8 +330,8 @@ class LLMClient:
             "stop_reason": "end_turn",
             "stop_sequence": None,
             "usage": {
-                "input_tokens": getattr(usage, "prompt_token_count", 0) or 0,
-                "output_tokens": getattr(usage, "candidates_token_count", 0) or 0,
+                "input_tokens": usage["prompt_tokens"],
+                "output_tokens": usage["completion_tokens"],
             },
         }).encode()
 
@@ -314,10 +343,10 @@ class LLMClient:
         vertexai=True) can point at this gateway and receive a native Vertex
         generateContent response without any SDK changes.
         """
-        text = override_text if override_text is not None else response.text
-        usage = response.usage_metadata
-        prompt_tokens = getattr(usage, "prompt_token_count", 0) or 0
-        completion_tokens = getattr(usage, "candidates_token_count", 0) or 0
+        text = override_text if override_text is not None else self.get_response_text(response)
+        usage = self.get_response_usage(response)
+        prompt_tokens = usage["prompt_tokens"]
+        completion_tokens = usage["completion_tokens"]
         return json.dumps({
             "candidates": [
                 {

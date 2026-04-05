@@ -60,9 +60,14 @@ class ChargebackLogger:
                            These map to GCP billing labels and appear as queryable
                            fields in the BigQuery usage_events table.
         """
-        input_tokens = getattr(usage, "prompt_token_count", 0) or 0
-        output_tokens = getattr(usage, "candidates_token_count", 0) or 0
-        total_tokens = getattr(usage, "total_token_count", 0) or 0
+        if isinstance(usage, dict):
+            input_tokens = usage.get("prompt_tokens", 0)
+            output_tokens = usage.get("completion_tokens", 0)
+            total_tokens = usage.get("total_tokens", 0)
+        else:
+            input_tokens = getattr(usage, "prompt_token_count", 0) or 0
+            output_tokens = getattr(usage, "candidates_token_count", 0) or 0
+            total_tokens = getattr(usage, "total_token_count", 0) or 0
 
         entry = {
             "log_name": _LOG_NAME,

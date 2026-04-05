@@ -28,7 +28,7 @@ model_catalog:
   # ── Anthropic Claude (via Vertex Model Garden) ────────────────────────────
   claude-sonnet-4-6:
     publisher: anthropic
-    vertex_model: claude-sonnet-4@20250514
+    vertex_model: publishers/anthropic/models/claude-sonnet-4-6@default
     description: "Anthropic's balanced model; strong reasoning and coding"
   claude-opus-4-6:
     publisher: anthropic

@@ -21,6 +21,7 @@ You don't want every team managing their own Vertex AI credentials, building the
 | **Zero credential management** | IAP handles authentication. Callers carry a Google identity token — no API keys to rotate, no service account JSON files to distribute or secure. |
 | **Per-caller access control** | Each caller gets their own policy: which models they can use, RPM and TPM rate limits, and an enabled/disabled toggle that takes effect within 60 seconds. Manage it all via the Admin API — no console access needed. |
 | **Automatic model routing** | Callers can omit the model name. The gateway classifies the prompt intent (CODE, ANALYSIS, CREATIVE, GENERAL) and picks the best model from their allowed list. Explicit model selection also supported. |
+| **Semantic Caching** | Automatically caches semantically similar requests using Firestore Vector Search. Reduces cost and latency for repetitive queries without requiring Redis. |
 | **OpenAI / Anthropic / Vertex SDK compatible** | Apps using any of the three major SDK wire formats work without code changes. Point the base URL at the gateway — the gateway detects the format and responds in kind. |
 | **Chargeback data out of the box** | Every request is logged to Cloud Logging and exported to BigQuery with caller identity, model, token counts, and your custom labels (`customer_id`, `cost_center`, `team`). Query it directly for billing or cost allocation. |
 | **Multi-model via one GCP bill** | Gemini, Claude, Llama, and Mistral all run through your Vertex AI quota. No separate provider agreements, no separate API keys, no separate bills. |
@@ -189,7 +190,23 @@ terraform -chdir=infra output admin_api_url
 terraform -chdir=infra output -raw admin_api_key
 ```
 
-### Onboard a new caller
+### Self-Service Onboarding via Concierge Agent
+
+Alternatively, you can use the **Gateway Concierge Agent** for self-service onboarding and configuration via chat! This agent uses the Google Agent Development Kit (ADK) and interacts directly with the gateway configuration in Firestore.
+
+To run the Concierge Agent locally:
+```bash
+# Set required environment variables
+export GOOGLE_CLOUD_PROJECT=YOUR_PROJECT_ID
+export GOOGLE_CLOUD_LOCATION=us-central1
+export GOOGLE_API_USE_CLIENT_CERTIFICATE=false
+
+# Run the agent
+python3 gateway_agent/agent.py
+```
+The agent will guide you through the onboarding process by asking questions and automatically creating the caller configuration in Firestore.
+
+### Onboard a new caller via API
 
 ```bash
 curl -X POST $ADMIN_API_URL/callers \

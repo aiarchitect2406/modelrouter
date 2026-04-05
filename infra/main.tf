@@ -116,7 +116,6 @@ module "service_ext_run" {
   env_vars = merge(
     {
       VERTEX_PROJECT              = var.project_id
-      GATEWAY_MODE                = var.direct_http_mode ? "http" : "grpc"
       VERTEX_REGION               = var.region
       RATE_LIMITER_BACKEND        = var.enable_redis ? "redis" : "firestore"
       DEFAULT_RPM                 = tostring(var.default_rate_limit_rpm)
@@ -163,20 +162,6 @@ locals {
   forwarding_rule_id = var.create_alb ? module.load_balancer[0].forwarding_rule_id : var.existing_forwarding_rule_id
 }
 
-# ── Service Extension (Traffic Extension on internal ALB) ──────────────────────
-module "service_extension" {
-  source = "./modules/service-extension"
-
-  project_id                = var.project_id
-  region                    = var.region
-  callout_service_url       = module.service_ext_run.service_url
-  callout_svc_name          = "ai-gateway-service-ext"
-  extension_timeout_seconds = var.extension_timeout_seconds
-  backend_service_id        = local.backend_service_id
-  forwarding_rule_id        = local.forwarding_rule_id
-
-  depends_on = [module.load_balancer, module.service_ext_run]
-}
 
 # ── Model Armor (optional content sanitization) ────────────────────────────────
 module "model_armor" {

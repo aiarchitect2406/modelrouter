@@ -27,7 +27,7 @@ resource "google_cloud_run_v2_service" "service" {
   project  = var.project_id
   name     = var.service_name
   location = var.region
-  ingress  = var.ingress == "internal" ? "INGRESS_TRAFFIC_INTERNAL_ONLY" : "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"
+  ingress  = var.ingress == "all" ? "INGRESS_TRAFFIC_ALL" : (var.ingress == "internal" ? "INGRESS_TRAFFIC_INTERNAL_ONLY" : "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER")
 
   template {
     scaling {
@@ -71,9 +71,16 @@ resource "google_cloud_run_v2_service" "service" {
   }
 }
 
-# Note: allUsers IAM binding is blocked by org policy.
-# The Cloud Run service is internal-only (INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER).
-# The internal ALB backend (serverless NEG) can reach it without explicit IAM
-# when traffic originates from internal GCP services.
+# Note: allUsers IAM binding might be blocked by org policy in some projects.
+# When ingress is "all", we also add the allUsers binding to allow direct access.
+
+resource "google_cloud_run_v2_service_iam_member" "public_access" {
+  count    = var.ingress == "all" ? 1 : 0
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_service.service.name
+  role     = "roles/run.invoker"
+  member   = "allUsers"
+}
 
 output "service_url" { value = google_cloud_run_v2_service.service.uri }

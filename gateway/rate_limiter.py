@@ -59,7 +59,11 @@ class _FirestoreRateLimiter(RateLimiter):
         now = int(time.time())
         window_start = now - (now % window_seconds)
 
-        @self._db.transaction()
+        from google.cloud import firestore
+        
+        transaction = self._db.transaction()
+
+        @firestore.transactional
         def txn(transaction):
             doc = ref.get(transaction=transaction)
             if doc.exists:
@@ -75,7 +79,7 @@ class _FirestoreRateLimiter(RateLimiter):
             return True
 
         try:
-            return txn()
+            return txn(transaction)
         except Exception as exc:
             logger.error("Rate limit Firestore error for %s: %s", counter_id, exc)
             return True  # fail-open: prefer availability over strict limiting on errors
