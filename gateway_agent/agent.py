@@ -107,7 +107,7 @@ def update_caller(identity: str, allowed_models: list[str] = None,
 
 agent = Agent(
     name="GatewayConcierge",
-    model="gemini-2.5-flash",
+    model="gemini-3-flash-preview",
     tools=[create_caller, update_caller],
     instruction="""You are the AI Gateway Concierge Agent.
 Your job is to help customers onboard onto the AI Gateway platform and manage their configuration.
