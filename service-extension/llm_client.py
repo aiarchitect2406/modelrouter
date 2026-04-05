@@ -197,6 +197,43 @@ class LLMClient:
                 config=GenerateContentConfig(max_output_tokens=max_tokens),
             )
 
+    def call_stream(self, model_id: str, openai_messages: list[dict],
+                    max_tokens: int = 2048):
+        """Call the specified model and yield chunks from the GenAI response stream."""
+        cfg = self._catalog.get(model_id)
+        if not cfg:
+            raise ValueError(f"Unknown model: {model_id!r}")
+
+        vertex_model = cfg["vertex_model"]
+        publisher = cfg["publisher"]
+
+        if publisher == "google":
+            contents, system = _openai_to_gemini(openai_messages)
+            return self._client.models.generate_content_stream(
+                model=vertex_model,
+                contents=contents,
+                config=GenerateContentConfig(
+                    system_instruction=system if system else None,
+                    max_output_tokens=max_tokens,
+                ),
+            )
+        elif publisher == "anthropic":
+            msgs, system = _openai_to_anthropic(openai_messages)
+            return self._client.models.generate_content_stream(
+                model=vertex_model,
+                contents=msgs,
+                config=GenerateContentConfig(
+                    system_instruction=system if system else None,
+                    max_output_tokens=max_tokens,
+                ),
+            )
+        else:
+            return self._client.models.generate_content_stream(
+                model=vertex_model,
+                contents=openai_messages,
+                config=GenerateContentConfig(max_output_tokens=max_tokens),
+            )
+
     # ── Response formatters ──────────────────────────────────────────────────
 
     def to_openai_format(self, response, model_id: str,
@@ -222,6 +259,29 @@ class LLMClient:
                 "total_tokens": getattr(usage, "total_token_count", 0) or 0,
             },
         }).encode()
+
+    def to_openai_chunk(self, chunk, model_id: str) -> bytes:
+        """Format a GenAI chunk as an OpenAI chat.completion.chunk SSE."""
+        text = chunk.text or ""
+        finish_reason = None
+        if chunk.candidates and chunk.candidates[0].finish_reason:
+            finish_reason = str(chunk.candidates[0].finish_reason).lower()
+            if finish_reason == "stop":
+                finish_reason = "stop"
+                
+        return f"data: {json.dumps({
+            'id': f'chatcmpl-{uuid.uuid4().hex[:12]}',
+            'object': 'chat.completion.chunk',
+            'created': int(__import__('time').time()),
+            'model': model_id,
+            'choices': [
+                {
+                    'index': 0,
+                    'delta': {'content': text},
+                    'finish_reason': finish_reason
+                }
+            ]
+        })}\n\n".encode()
 
     def to_anthropic_format(self, response, model_id: str,
                              override_text: str = None) -> bytes:

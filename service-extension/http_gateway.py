@@ -167,16 +167,19 @@ class GatewayHandler(BaseHTTPRequestHandler):
         # --- Rate limit ---
         rpm_limit = idd.get("rate_limit_rpm", int(os.environ.get("DEFAULT_RPM", "20")))
         tpm_limit = idd.get("rate_limit_tpm", 0)
-        if not _limiter.check(idd["tenant_id"], rpm_limit, tpm_limit):
-            self.send_response_body(429, json.dumps({"error": "Rate limit exceeded", "retry_after": 60}).encode())
-            return
-
+        
         # --- Extract prompt ---
         prompt = ""
         for msg in reversed(messages):
             if msg.get("role") in ("user", None):
                 prompt = msg.get("content", "")
                 break
+
+        # Estimate tokens (heuristic)
+        estimated_tokens = len(prompt) // 4
+        if not _limiter.check(idd["tenant_id"], rpm_limit, tpm_limit, tokens=estimated_tokens):
+            self.send_response_body(429, json.dumps({"error": "Rate limit exceeded", "retry_after": 60}).encode())
+            return
 
         # --- Model Armor: check prompt ---
         if _armor:
@@ -192,40 +195,80 @@ class GatewayHandler(BaseHTTPRequestHandler):
             target_models = allowed_models if allowed_models else list(_classifier._catalog.keys())
             intent, model_id = _classifier.classify(prompt, target_models)
 
+        # Check if streaming requested
+        stream_requested = payload.get("stream", False)
+
         # --- LLM call ---
-        try:
-            response = _llm.call(model_id, messages, max_tokens)
-        except Exception as exc:
-            logger.error("LLM call failed for model=%s: %s", model_id, exc)
-            self.send_response_body(502, json.dumps({"error": f"LLM backend error: {exc}"}).encode())
+        if stream_requested:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            
+            try:
+                chunks = _llm.call_stream(model_id, messages, max_tokens)
+                for chunk in chunks:
+                    if request_format == "openai":
+                        chunk_bytes = _llm.to_openai_chunk(chunk, model_id)
+                        self.wfile.write(chunk_bytes)
+                        self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except Exception as exc:
+                logger.error("Streaming failed for model=%s: %s", model_id, exc)
+                self.wfile.write(f"data: {json.dumps({'error': str(exc)})}\n\n".encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
             return
-
-        # --- Model Armor: check response ---
-        response_text = response.text
-        if _armor:
-            safe, _ = _armor.check_response(response_text)
-            if not safe:
-                response_text = "[Response blocked by content policy]"
-
-        # --- Chargeback log ---
-        _chargeback.log(
-            tenant_id=idd["tenant_id"],
-            identity=idd.get("identity", "unknown"),
-            model=model_id,
-            intent=intent,
-            usage=response.usage_metadata,
-            custom_labels=idd.get("custom_labels", {}),
-        )
-
-        # --- Serialize response ---
-        if request_format == "anthropic":
-            body_bytes = _llm.to_anthropic_format(response, model_id, override_text=response_text)
-        elif request_format == "vertex":
-            body_bytes = _llm.to_vertex_format(response, model_id, override_text=response_text)
         else:
-            body_bytes = _llm.to_openai_format(response, model_id, override_text=response_text)
+            try:
+                response = _llm.call(model_id, messages, max_tokens)
+            except Exception as exc:
+                logger.warning("LLM call failed for model=%s: %s. Trying fallback...", model_id, exc)
+                fallback_model = None
+                for m in allowed_models:
+                    if m != model_id:
+                        fallback_model = m
+                        break
+                if fallback_model:
+                    logger.info("Using fallback model: %s", fallback_model)
+                    try:
+                        response = _llm.call(fallback_model, messages, max_tokens)
+                        model_id = fallback_model # update model_id for logging/response
+                    except Exception as exc2:
+                         self.send_response_body(502, json.dumps({"error": f"LLM backend error (fallback failed): {exc2}"}).encode())
+                         return
+                else:
+                    self.send_response_body(502, json.dumps({"error": f"LLM backend error: {exc}"}).encode())
+                    return
 
-        self.send_response_body(200, body_bytes)
+            # --- Model Armor: check response ---
+            response_text = response.text
+            if _armor:
+                safe, _ = _armor.check_response(response_text)
+                if not safe:
+                    response_text = "[Response blocked by content policy]"
+
+            # --- Chargeback log ---
+            _chargeback.log(
+                tenant_id=idd["tenant_id"],
+                identity=idd.get("identity", "unknown"),
+                model=model_id,
+                intent=intent,
+                usage=response.usage_metadata,
+                custom_labels=idd.get("custom_labels", {}),
+            )
+
+            # --- Serialize response ---
+            if request_format == "anthropic":
+                body_bytes = _llm.to_anthropic_format(response, model_id, override_text=response_text)
+            elif request_format == "vertex":
+                body_bytes = _llm.to_vertex_format(response, model_id, override_text=response_text)
+            else:
+                body_bytes = _llm.to_openai_format(response, model_id, override_text=response_text)
+
+            self.send_response_body(200, body_bytes)
 
 
 if __name__ == "__main__":

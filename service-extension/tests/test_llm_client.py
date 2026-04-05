@@ -65,6 +65,17 @@ def test_google_model_call(llm_client):
     call_kwargs = mock_genai.models.generate_content.call_args
     assert call_kwargs.kwargs["model"] == "gemini-2.5-pro"
 
+def test_call_stream(llm_client):
+    """call_stream calls generate_content_stream."""
+    client, mock_genai = llm_client
+    mock_genai.models.generate_content_stream.return_value = iter([_make_mock_response("Chunk")])
+
+    resp = client.call_stream("gemini-2.5-pro", SAMPLE_MESSAGES, max_tokens=512)
+
+    mock_genai.models.generate_content_stream.assert_called_once()
+    call_kwargs = mock_genai.models.generate_content_stream.call_args
+    assert call_kwargs.kwargs["model"] == "gemini-2.5-pro"
+
 
 def test_anthropic_model_call(llm_client):
     """Anthropic publisher uses Anthropic Messages API format."""
@@ -144,6 +155,24 @@ def test_to_openai_format_structure(llm_client):
     assert data["usage"]["completion_tokens"] == 5
     assert data["usage"]["total_tokens"] == 15
 
+def test_to_openai_chunk(llm_client):
+    """Output must be valid OpenAI chat.completion.chunk SSE."""
+    client, _ = llm_client
+    mock_chunk = MagicMock()
+    mock_chunk.text = "Chunk content"
+    mock_chunk.candidates = [MagicMock(finish_reason="STOP")]
+    
+    output = client.to_openai_chunk(mock_chunk, "gemini-2.5-pro")
+    
+    assert output.startswith(b"data: ")
+    json_str = output[6:].decode().strip()
+    data = json.loads(json_str)
+    
+    assert data["object"] == "chat.completion.chunk"
+    assert data["model"] == "gemini-2.5-pro"
+    assert len(data["choices"]) == 1
+    assert data["choices"][0]["delta"]["content"] == "Chunk content"
+    assert data["choices"][0]["finish_reason"] == "stop"
 
 def test_to_openai_format_with_override_text(llm_client):
     """override_text replaces the LLM response text."""
