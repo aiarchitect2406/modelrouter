@@ -138,10 +138,12 @@ module "service_ext_run" {
 }
 
 # ── Internal Application Load Balancer with IAP ────────────────────────────────
-# The service extension serves both roles: the ALB default backend (GET /health)
-# and the Traffic Extension callout (all AI traffic via gRPC ext_proc).
-# This eliminates the separate health-backend service — one image, one service.
+# Optional: set create_alb=false to attach the Service Extension to an existing
+# ALB you manage outside this Terraform. Provide existing_backend_service_id and
+# existing_forwarding_rule_id in that case.
+# IAP is enabled when iap_oauth_client_id is non-empty (recommended for production).
 module "load_balancer" {
+  count  = var.create_alb ? 1 : 0
   source = "./modules/load-balancer"
 
   project_id              = var.project_id
@@ -155,6 +157,12 @@ module "load_balancer" {
   depends_on = [module.service_ext_run, module.vpc]
 }
 
+locals {
+  # Route to either the Terraform-managed ALB or a bring-your-own one.
+  backend_service_id = var.create_alb ? module.load_balancer[0].backend_service_id : var.existing_backend_service_id
+  forwarding_rule_id = var.create_alb ? module.load_balancer[0].forwarding_rule_id : var.existing_forwarding_rule_id
+}
+
 # ── Service Extension (Traffic Extension on internal ALB) ──────────────────────
 module "service_extension" {
   source = "./modules/service-extension"
@@ -164,8 +172,8 @@ module "service_extension" {
   callout_service_url       = module.service_ext_run.service_url
   callout_svc_name          = "ai-gateway-service-ext"
   extension_timeout_seconds = var.extension_timeout_seconds
-  backend_service_id        = module.load_balancer.backend_service_id
-  forwarding_rule_id        = module.load_balancer.forwarding_rule_id
+  backend_service_id        = local.backend_service_id
+  forwarding_rule_id        = local.forwarding_rule_id
 
   depends_on = [module.load_balancer, module.service_ext_run]
 }

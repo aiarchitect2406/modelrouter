@@ -133,60 +133,122 @@ terraform apply  # type "yes" to confirm
 Terraform creates all resources in one pass (~5–8 minutes). At the end, it outputs:
 
 ```
-gateway_url           = "https://10.100.0.5"    ← internal ALB IP
+gateway_url           = "https://10.100.0.5"    ← internal ALB IP (what your apps call)
 service_ext_url       = "https://ai-gateway-service-ext-xxx.run.app"
+admin_api_url         = "https://ai-gateway-admin-api-xxx.run.app"  ← Admin API
 artifact_registry_url = "us-central1-docker.pkg.dev/your-project/ai-gateway"
 bigquery_table        = "your-project.ai_gateway.usage_events"
-seed_command_example  = "python scripts/seed_identities.py ..."
 ```
 
 Note the `gateway_url` — this is what your upstream apps call.
+Note the `admin_api_url` — this is what you use to manage callers.
+
+Retrieve the Admin API key (sensitive, not shown by default):
+
+```bash
+terraform output -raw admin_api_key
+```
+
+Store both values — you'll need them in the next step.
 
 ---
 
 ## Step 7 — Provision caller access
 
-Each caller (a service account for an AI app, or a user email) needs a record in the identity registry before it can use the gateway.
+Each caller needs a record in the identity registry before it can use the gateway. The **Admin API** is the primary way to manage this — no console access, no scripts, no YAML editing required.
 
-**Provision a service account (for an AI app or agentic workflow):**
-
-```bash
-python scripts/seed_identities.py \
-    --project YOUR_PROJECT_ID \
-    --identity my-ai-app@your-project.iam.gserviceaccount.com \
-    --tenant search-team \
-    --models "gemini-2.5-pro,gemini-2.5-flash,claude-sonnet-4-6" \
-    --rpm 200 \
-    --tpm 2000000 \
-    --labels '{"env":"prod","cost_center":"CC-001","team":"search"}'
-```
-
-**Provision a human user (for interactive apps):**
+Set your Admin API URL and key from Step 6:
 
 ```bash
-python scripts/seed_identities.py \
-    --project YOUR_PROJECT_ID \
-    --identity alice@your-company.com \
-    --tenant platform-team \
-    --models "gemini-2.5-flash" \
-    --rpm 50 \
-    --labels '{"env":"dev","cost_center":"CC-002","team":"platform"}'
+export ADMIN_URL=$(terraform -chdir=infra output -raw admin_api_url)
+export ADMIN_KEY=$(terraform -chdir=infra output -raw admin_api_key)
 ```
 
-**Key fields:**
+### Onboard a service account (AI app or agentic workflow)
 
-| Field | Description |
-|---|---|
-| `identity` | IAP email — service account or user email |
-| `tenant` | Logical group name for billing grouping |
-| `models` | Comma-separated list of model IDs this caller is allowed to use |
-| `rpm` | Maximum requests per minute |
-| `tpm` | Maximum tokens per minute |
-| `labels` | Custom key-value pairs that appear in every chargeback log (use for cost center, team, product) |
+```bash
+curl -X POST $ADMIN_URL/callers \
+  -H "x-admin-api-key: $ADMIN_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "identity": "my-ai-app@your-project.iam.gserviceaccount.com",
+    "tenant": "search-team",
+    "display_name": "Search & Recommendations App",
+    "allowed_models": ["gemini-2.5-pro", "gemini-2.5-flash", "claude-sonnet-4-6"],
+    "rate_limit_rpm": 200,
+    "rate_limit_tpm": 2000000,
+    "labels": {"env": "prod", "cost_center": "CC-001", "team": "search"}
+  }'
+```
 
-> **Alternative — auto-provision mode:** Set `identity_auto_provision = true` in `terraform.tfvars`
-> and re-apply. Any IAP-authenticated caller gets default limits on first request.
-> You can then override individual callers in Firestore with higher limits or broader model access.
+### Onboard a human user (developer or interactive app)
+
+```bash
+curl -X POST $ADMIN_URL/callers \
+  -H "x-admin-api-key: $ADMIN_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "identity": "alice@your-company.com",
+    "tenant": "platform-team",
+    "display_name": "Alice (Platform Engineer)",
+    "allowed_models": ["gemini-2.5-flash"],
+    "rate_limit_rpm": 50,
+    "rate_limit_tpm": 100000,
+    "labels": {"env": "dev", "cost_center": "CC-002", "team": "platform"}
+  }'
+```
+
+### Caller fields reference
+
+| Field | Required | Description |
+|---|---|---|
+| `identity` | yes | IAP email — service account or user email |
+| `tenant` | yes | Billing group / team name |
+| `display_name` | no | Human-readable label for your reference |
+| `enabled` | no | `true` (default) or `false` to block immediately |
+| `allowed_models` | no | List of model IDs — defaults to `["gemini-2.5-flash"]` |
+| `rate_limit_rpm` | no | Max requests per minute — defaults to global default |
+| `rate_limit_tpm` | no | Max tokens per minute — defaults to global default |
+| `labels` | no | Custom key-value pairs on every chargeback log entry |
+
+### List, update, and remove callers
+
+```bash
+# List all callers
+curl $ADMIN_URL/callers -H "x-admin-api-key: $ADMIN_KEY"
+
+# Filter by tenant
+curl "$ADMIN_URL/callers?tenant=search-team" -H "x-admin-api-key: $ADMIN_KEY"
+
+# Get a specific caller  ({id} = email with @ → _at_ and . → _)
+curl $ADMIN_URL/callers/my-ai-app_at_your-project_iam_gserviceaccount_com \
+  -H "x-admin-api-key: $ADMIN_KEY"
+
+# Update specific fields (rate limits, models, labels, enabled status)
+curl -X PATCH $ADMIN_URL/callers/{id} \
+  -H "x-admin-api-key: $ADMIN_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"rate_limit_rpm": 500, "allowed_models": ["gemini-2.5-pro", "gemini-2.5-flash", "claude-sonnet-4-6"]}'
+
+# Disable a caller (takes effect immediately — no cache delay)
+curl -X PATCH $ADMIN_URL/callers/{id} \
+  -H "x-admin-api-key: $ADMIN_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"enabled": false}'
+
+# Remove a caller permanently
+curl -X DELETE $ADMIN_URL/callers/{id} -H "x-admin-api-key: $ADMIN_KEY"
+```
+
+All changes take effect within 60 seconds (identity cache TTL).
+
+> **Bulk onboarding** — for large initial deployments, edit `gateway-config.yaml` at the repo root
+> and run `python scripts/apply_config.py --project YOUR_PROJECT_ID --dry-run` to preview,
+> then without `--dry-run` to apply. Terraform also syncs this file on every `terraform apply`.
+
+> **Auto-provision mode** — set `identity_auto_provision = true` in `terraform.tfvars` and re-apply.
+> Any IAP-authenticated caller gets default limits automatically on their first request.
+> Use this for open internal developer platforms; tune individual callers via the Admin API afterward.
 
 ---
 

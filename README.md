@@ -15,16 +15,17 @@ You don't want every team managing their own Vertex AI credentials, building the
 
 ## What you get
 
-Once deployed, your platform has:
-
-- **One HTTPS endpoint** for all AI traffic — internal teams and customer apps all call the same URL
-- **Zero credential management for callers** — authentication is handled by Google IAP; apps carry an identity token, not a service account key
-- **Per-caller access control** — you decide which models each team or customer can use, set their rate limits, and enable/disable them instantly
-- **Automatic model routing** — callers can omit the model name; the gateway classifies the prompt intent and picks the best model automatically
-- **SDK compatibility** — apps using the OpenAI, Anthropic, or Vertex AI SDK work without code changes; they just point at the gateway URL
-- **Chargeback billing data** — every request is logged with the caller's identity, model used, token counts, and your custom labels (team, cost center, customer ID); exported to BigQuery automatically
-- **Content safety** — optional prompt and response scanning via Google Cloud Model Armor (PII, harmful content, prompt injection)
-- **One GCP bill** — all model usage flows through your Vertex AI quota; no separate provider accounts needed for Claude, Llama, or Mistral
+| Feature | What it means for your platform |
+|---|---|
+| **Single HTTPS endpoint** | Every internal team and customer app calls one URL. No per-team infrastructure. No model-specific endpoints to manage. |
+| **Zero credential management** | IAP handles authentication. Callers carry a Google identity token — no API keys to rotate, no service account JSON files to distribute or secure. |
+| **Per-caller access control** | Each caller gets their own policy: which models they can use, RPM and TPM rate limits, and an enabled/disabled toggle that takes effect within 60 seconds. Manage it all via the Admin API — no console access needed. |
+| **Automatic model routing** | Callers can omit the model name. The gateway classifies the prompt intent (CODE, ANALYSIS, CREATIVE, GENERAL) and picks the best model from their allowed list. Explicit model selection also supported. |
+| **OpenAI / Anthropic / Vertex SDK compatible** | Apps using any of the three major SDK wire formats work without code changes. Point the base URL at the gateway — the gateway detects the format and responds in kind. |
+| **Chargeback data out of the box** | Every request is logged to Cloud Logging and exported to BigQuery with caller identity, model, token counts, and your custom labels (`customer_id`, `cost_center`, `team`). Query it directly for billing or cost allocation. |
+| **Multi-model via one GCP bill** | Gemini, Claude, Llama, and Mistral all run through your Vertex AI quota. No separate provider agreements, no separate API keys, no separate bills. |
+| **Content safety (optional)** | Enable Google Cloud Model Armor to scan every prompt and response for PII, harmful content, and prompt injection — without any changes to caller code. |
+| **Scales to zero** | Cloud Run and Cloud Functions are pay-per-request. No idle compute cost. Scales up automatically under load. |
 
 ---
 
@@ -179,60 +180,74 @@ This gives you the data to bill your customers for their AI usage, or to do inte
 
 ## Managing callers
 
-All caller access is configured in **`gateway-config.yaml`** at the repo root — a single file that defines every caller, their allowed models, rate limits, and billing labels. Edit the file and apply:
+Terraform deploys an **Admin API** (Cloud Function) alongside the gateway. It is the primary way to onboard, configure, and manage callers day-to-day — no YAML files, no CLI, no console access needed.
 
-```yaml
-# gateway-config.yaml
-
-defaults:
-  rate_limit_rpm: 20
-  rate_limit_tpm: 100000
-  allowed_models:
-    - gemini-2.5-flash
-
-callers:
-  - identity: search-app@my-project.iam.gserviceaccount.com
-    tenant: platform-team
-    display_name: "Search App"
-    allowed_models: [gemini-2.5-pro, gemini-2.5-flash, claude-sonnet-4-6]
-    rate_limit_rpm: 200
-    rate_limit_tpm: 1000000
-    labels:
-      env: production
-      team: search
-      cost_center: CC-001
-
-  - identity: app@customer-project.iam.gserviceaccount.com
-    tenant: customer-acme
-    display_name: "Acme Corp — Production"
-    allowed_models: [gemini-2.5-pro, gemini-2.5-flash]
-    rate_limit_rpm: 100
-    rate_limit_tpm: 500000
-    labels:
-      customer_id: acme-corp
-      cost_center: CUST-ACME-001
-```
-
-**Apply the config:**
+After `terraform apply`, retrieve your Admin API URL and key:
 
 ```bash
-# Preview what will change
-python scripts/apply_config.py --project YOUR_PROJECT_ID --dry-run
-
-# Apply — upserts all callers to Firestore
-python scripts/apply_config.py --project YOUR_PROJECT_ID
-
-# Also remove callers no longer in the file
-python scripts/apply_config.py --project YOUR_PROJECT_ID --prune
+terraform -chdir=infra output admin_api_url
+terraform -chdir=infra output -raw admin_api_key
 ```
 
-Or just run `terraform apply` — it detects changes to `gateway-config.yaml` and syncs automatically.
+### Onboard a new caller
 
-Changes take effect within 60 seconds (identity cache TTL). No gateway restart needed.
+```bash
+curl -X POST $ADMIN_API_URL/callers \
+  -H "x-admin-api-key: $ADMIN_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "identity": "app@customer-project.iam.gserviceaccount.com",
+    "tenant": "customer-acme",
+    "display_name": "Acme Corp — Production",
+    "allowed_models": ["gemini-2.5-pro", "gemini-2.5-flash"],
+    "rate_limit_rpm": 200,
+    "rate_limit_tpm": 1000000,
+    "labels": {"customer_id": "acme-corp", "env": "prod", "cost_center": "CC-001"}
+  }'
+```
 
-**To disable a caller** — set `enabled: false` in their entry and apply. Takes effect immediately (disabled status bypasses the cache).
+### List all callers
 
-**Auto-provisioning** — set `identity_auto_provision = true` in `terraform.tfvars` to give any IAP-authenticated caller default limits on first request, without pre-registering them. Useful for open internal developer platforms.
+```bash
+curl $ADMIN_API_URL/callers -H "x-admin-api-key: $ADMIN_API_KEY"
+
+# Filter by tenant
+curl "$ADMIN_API_URL/callers?tenant=customer-acme" -H "x-admin-api-key: $ADMIN_API_KEY"
+```
+
+### Update models or rate limits
+
+```bash
+curl -X PATCH $ADMIN_API_URL/callers/{id} \
+  -H "x-admin-api-key: $ADMIN_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"allowed_models": ["gemini-2.5-pro", "gemini-2.5-flash", "claude-sonnet-4-6"], "rate_limit_rpm": 500}'
+```
+
+### Disable a caller instantly
+
+```bash
+curl -X PATCH $ADMIN_API_URL/callers/{id} \
+  -H "x-admin-api-key: $ADMIN_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"enabled": false}'
+```
+
+Takes effect on the next request — disabled status is always checked live, no cache delay.
+
+### Remove a caller
+
+```bash
+curl -X DELETE $ADMIN_API_URL/callers/{id} -H "x-admin-api-key: $ADMIN_API_KEY"
+```
+
+`{id}` is the IAP email in safe form — replace `@` with `_at_` and `.` with `_`. Example: `app_at_customer-project_iam_gserviceaccount_com`.
+
+All changes take effect within 60 seconds (identity cache TTL). No gateway restart needed.
+
+**Bulk onboarding** — for large initial deployments, edit `gateway-config.yaml` at the repo root and run `python scripts/apply_config.py --project YOUR_PROJECT_ID`. Terraform also syncs this file automatically on `terraform apply`.
+
+**Auto-provisioning** — set `identity_auto_provision = true` in `terraform.tfvars` to give any IAP-authenticated caller default limits on their first request without pre-registering. Useful for open internal developer platforms.
 
 ---
 
@@ -300,24 +315,100 @@ sequenceDiagram
 
 ---
 
+## Deployment topologies
+
+Model Router supports two deployment topologies, configured via Terraform variables. **The gateway code is identical in both** — only infrastructure differs.
+
+### ISV topology
+
+Callers are your SaaS customers or external apps. The gateway is internet-accessible (or reachable over VPN), with IAP handling authentication before any request reaches the gateway.
+
+```
+Internet / Partner Networks
+        │
+        ▼
+[External or Internal ALB]  ←── IAP authenticates every caller
+        │
+        ▼
+[Model Router · Cloud Run]  ──→  Vertex AI Model Garden
+        │
+  [Firestore · Redis]             (Gemini, Claude, Llama, Mistral)
+```
+
+### Enterprise topology
+
+For centralized internal deployments — one gateway for all engineering teams — the key difference is the ALB has no public IP. Only traffic within your VPC can reach it. Everything else is the same gateway code.
+
+```mermaid
+flowchart TD
+    subgraph vpc["Your GCP VPC"]
+        subgraph lb["Internal Application Load Balancer — no public IP"]
+            IAP["Identity-Aware Proxy · optional\nGoogle Workspace · Okta · Entra ID"]
+        end
+
+        subgraph run["Cloud Run — Serverless VPC Connector"]
+            GW["Model Router\nAuth · Rate Limit · Route · Log"]
+            ADMAPI["Admin API · Cloud Function"]
+        end
+
+        FS[("Firestore\nIdentity Registry · Rate Counters")]
+        REDIS[("Memorystore Redis\nenable_redis=true")]
+    end
+
+    CALLERS["Internal apps · service accounts\nEngineering teams · agentic workflows"]
+    VERTEX["Vertex AI Model Garden\nGemini · Claude · Llama · Mistral"]
+
+    CALLERS -->|"IAP identity token"| IAP
+    IAP -.->|"Unauthenticated → 401"| CALLERS
+    IAP -->|"Verified identity"| GW
+    ADMAPI <-->|"x-admin-api-key"| FS
+    GW <-->|"Policy · rate counters"| FS
+    GW <-.->|"optional"| REDIS
+    GW -->|"Vertex AI API"| VERTEX
+```
+
+**Configuration differences vs ISV:**
+
+| | ISV | Enterprise |
+|---|---|---|
+| Load balancer | External or Internal ALB | Internal ALB — no public IP |
+| Callers | SaaS customers, external apps | Internal teams, service accounts |
+| Rate limiting | Firestore (default) | Redis recommended (`enable_redis=true`) |
+| Vertex AI | Public endpoint + IAM | Same; optionally add PSC¹ for stricter isolation |
+
+**Terraform for enterprise topology:**
+```hcl
+# infra/terraform.tfvars
+enable_redis = true    # Redis for team-scale throughput
+create_vpc   = true    # dedicated VPC restricting public access
+```
+
+> ¹ **Private Service Connect for Vertex AI:** For regulated environments, configure a [PSC endpoint for Vertex AI](https://cloud.google.com/vertex-ai/docs/general/private-service-connect) and point the gateway's `VERTEX_ENDPOINT` env var at the VPC-internal IP. No gateway code changes required.
+
+---
+
 ## What Terraform deploys
 
 Running `terraform apply` creates all of the following in your GCP project:
 
-| Resource | Purpose |
-|---|---|
-| Internal Application Load Balancer | Single HTTPS entry point on your VPC |
-| Identity-Aware Proxy | Authentication layer on the ALB |
-| Cloud Run service | The gateway — auto-scales to zero, handles all request processing |
-| Firestore database | Identity registry and rate limit counters |
-| Artifact Registry | Stores the gateway Docker image |
-| VPC + subnets | Network boundary (or reuse your existing VPC) |
-| Cloud Logging sink | Exports chargeback logs to BigQuery |
-| BigQuery dataset | `ai_gateway.usage_events` table for billing queries |
-| *(optional)* Memorystore Redis | High-scale rate limiting (>1,000 RPM) |
-| *(optional)* Model Armor template | Content safety filters for prompts and responses |
+| Resource | Created by default | Notes |
+|---|---|---|
+| Internal Application Load Balancer | ✓ (`create_alb=true`) | Single HTTPS entry point; set `create_alb=false` to reuse an existing ALB |
+| Identity-Aware Proxy | ✓ when `iap_oauth_client_id` is set | Auth layer on the ALB; omit the OAuth client ID to skip IAP (not recommended for production) |
+| Cloud Run service | ✓ | The gateway — auto-scales to zero, handles all request processing |
+| Admin API (Cloud Function) | ✓ | Fully managed REST API to onboard and manage callers — no console access needed |
+| Secret Manager | ✓ | Stores the Admin API key securely |
+| Firestore database | ✓ | Identity registry and rate limit counters |
+| Artifact Registry | ✓ | Stores the gateway Docker image |
+| VPC + subnets | ✓ (`create_vpc=true`) | Set `create_vpc=false` to reuse an existing VPC |
+| Cloud Logging sink | ✓ | Exports chargeback logs to BigQuery |
+| BigQuery dataset | ✓ | `ai_gateway.usage_events` table for billing queries |
+| Memorystore Redis | ✗ | Enable with `enable_redis=true` — required for >1,000 RPM |
+| Model Armor template | ✗ | Enable with `enable_model_armor=true` — content safety filters |
 
-Estimated GCP cost for a lightly loaded gateway (excluding LLM token costs): **~$50–100/month** (Cloud Run and Firestore are pay-per-use and near-zero at low traffic; the main fixed cost is the internal ALB at ~$18/month).
+> **Pre-requisites for the Service Extension:** A Traffic Extension attaches to an ALB backend service and forwarding rule. Both are required for request interception to work. If you set `create_alb=false`, your existing ALB must support GCP Traffic Extensions — provide its `backend_service_id` and `forwarding_rule_id` as Terraform inputs.
+
+Estimated GCP cost for a lightly loaded gateway (excluding LLM token costs): **~$50–100/month** (Cloud Run and Firestore are pay-per-use and near-zero at low traffic; the main fixed cost is the internal ALB at ~$18/month). The Admin API Cloud Function costs near-zero at typical admin call volumes.
 
 ---
 
@@ -409,9 +500,12 @@ cp infra/terraform.tfvars.example infra/terraform.tfvars
 # 3. Deploy all infrastructure (~5–8 minutes)
 cd infra && terraform init && terraform apply
 
-# 4. Provision your first caller
-python scripts/seed_identities.py \
-    --project YOUR_PROJECT_ID \
-    --identity my-app@your-project.iam.gserviceaccount.com \
-    --tenant my-team --models "gemini-2.5-flash" --rpm 100
+# 4. Onboard your first caller via the Admin API
+ADMIN_URL=$(terraform output -raw admin_api_url)
+ADMIN_KEY=$(terraform output -raw admin_api_key)
+
+curl -X POST $ADMIN_URL/callers \
+  -H "x-admin-api-key: $ADMIN_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"identity":"my-app@your-project.iam.gserviceaccount.com","tenant":"my-team","allowed_models":["gemini-2.5-flash"],"rate_limit_rpm":100}'
 ```

@@ -40,8 +40,29 @@ variable "identity_auto_provision" {
 }
 
 # ── Networking ─────────────────────────────────────────────────────────────────
-# The gateway is always deployed on an internal ALB. Traffic originates from
-# upstream AI apps and agentic workflows inside the same VPC or connected network.
+# create_alb=true (default): Terraform creates a new Internal ALB and Service Extension.
+# create_alb=false: bring your own ALB — provide existing_backend_service_id and
+# existing_forwarding_rule_id so the Service Extension can attach to it.
+# NOTE: An ALB with a Traffic Extension is required for the Service Extension to intercept
+# requests. If create_alb=false, your existing ALB must support Traffic Extensions.
+variable "create_alb" {
+  type        = bool
+  default     = true
+  description = "Create the Internal Application Load Balancer. Set false to reuse an existing ALB — provide existing_backend_service_id and existing_forwarding_rule_id."
+}
+
+variable "existing_backend_service_id" {
+  type        = string
+  default     = ""
+  description = "Existing ALB backend service resource ID (required when create_alb=false)"
+}
+
+variable "existing_forwarding_rule_id" {
+  type        = string
+  default     = ""
+  description = "Existing ALB forwarding rule resource ID (required when create_alb=false)"
+}
+
 variable "create_vpc" {
   type        = bool
   default     = true

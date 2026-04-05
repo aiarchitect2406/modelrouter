@@ -1,6 +1,6 @@
 output "gateway_url" {
-  description = "URL of the Application Load Balancer (send AI requests here)"
-  value       = module.load_balancer.gateway_url
+  description = "URL of the Application Load Balancer (send AI requests here). Empty when create_alb=false — use your existing ALB URL."
+  value       = var.create_alb ? module.load_balancer[0].gateway_url : "(using existing ALB — check your ALB configuration for the URL)"
 }
 
 output "service_ext_url" {
