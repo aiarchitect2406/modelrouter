@@ -22,7 +22,7 @@ __pycache__/
 .venv/
 venv/
 dist/
-
+.pytest_cache/
 # Docker
 *.tar
 

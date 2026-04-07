@@ -59,7 +59,13 @@ class Classifier:
         config = _load_config()
         project = os.environ.get("VERTEX_PROJECT", "")
         region = os.environ.get("VERTEX_REGION", "us-central1")
-        client = genai.Client(vertexai=True, project=project, location=region)
+        # Gemini 3.x classification models require the global endpoint.
+        # Check the catalog entry for the configured classification model.
+        catalog = config.get("model_catalog", {})
+        classification_model = config.get("classification_model", "gemini-2.5-flash-lite")
+        model_cfg = catalog.get(classification_model, {})
+        client_location = model_cfg.get("location", region)
+        client = genai.Client(vertexai=True, project=project, location=client_location)
         return cls(config, client)
 
     def _build_system_prompt(self) -> str:

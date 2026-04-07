@@ -46,4 +46,20 @@ resource "google_firestore_index" "rate_counters" {
   }
 }
 
+# Vector index for semantic cache — enables Firestore vector search on cached embeddings.
+# text-embedding-004 produces 768-dimensional vectors.
+resource "google_firestore_index" "semantic_cache_vector" {
+  project    = var.project_id
+  database   = google_firestore_database.default.name
+  collection = "semantic_cache"
+
+  fields {
+    field_path  = "embedding"
+    vector_config {
+      dimension = 768
+      flat {}
+    }
+  }
+}
+
 output "database_id" { value = google_firestore_database.default.name }

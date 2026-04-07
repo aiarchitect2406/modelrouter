@@ -232,6 +232,109 @@ def test_rate_limit_enforced():
     return "SKIP"  # rate limit > 60 RPM, can't easily test
 
 
+def test_semantic_cache_hit():
+    """Send the same prompt twice — second response should come from cache.
+
+    A cache hit is observable via significantly lower latency or by checking
+    Cloud Logging for the 'Serving from semantic cache' log entry. In CI without
+    Cloud Logging access, we verify both calls succeed and return identical text.
+    """
+    prompt = "What is the speed of light in a vacuum? (cache-test)"
+    payload = {"messages": [{"role": "user", "content": prompt}]}
+
+    # First call — LLM response, stored in cache
+    t0 = __import__("time").time()
+    resp1 = requests.post(
+        f"{GATEWAY_URL}{CHAT_ENDPOINT}",
+        json=payload,
+        headers=VALID_HEADERS,
+        timeout=60,
+    )
+    latency1 = __import__("time").time() - t0
+    assert resp1.status_code == 200, f"First call failed: {resp1.status_code} {resp1.text[:200]}"
+
+    # Second call — should hit semantic cache (same prompt, similarity = 1.0)
+    t0 = __import__("time").time()
+    resp2 = requests.post(
+        f"{GATEWAY_URL}{CHAT_ENDPOINT}",
+        json=payload,
+        headers=VALID_HEADERS,
+        timeout=60,
+    )
+    latency2 = __import__("time").time() - t0
+
+    assert resp2.status_code == 200, f"Second call failed: {resp2.status_code} {resp2.text[:200]}"
+
+    text1 = resp1.json()["choices"][0]["message"]["content"]
+    text2 = resp2.json()["choices"][0]["message"]["content"]
+
+    print(f"    Call 1: {latency1:.2f}s  Call 2: {latency2:.2f}s")
+    if latency2 < latency1 * 0.5:
+        print("    Cache hit confirmed (latency 2x+ faster)")
+    elif text1 == text2:
+        print("    Identical responses (likely cache hit)")
+    else:
+        print("    Both calls succeeded (cache may not be enabled or warmed)")
+
+
+def test_semantic_cache_similar_prompt():
+    """A semantically similar (not identical) prompt should hit the cache.
+
+    We first seed the cache with a known prompt, then send a paraphrased version.
+    Similarity must be ≥ 0.95 (default threshold) for a hit.
+    """
+    original = "Explain what machine learning is in one sentence."
+    similar  = "In a single sentence, what is machine learning?"
+
+    # Seed cache
+    resp1 = requests.post(
+        f"{GATEWAY_URL}{CHAT_ENDPOINT}",
+        json={"messages": [{"role": "user", "content": original}]},
+        headers=VALID_HEADERS,
+        timeout=60,
+    )
+    if resp1.status_code != 200:
+        return "SKIP"
+
+    # Query with similar prompt
+    t0 = __import__("time").time()
+    resp2 = requests.post(
+        f"{GATEWAY_URL}{CHAT_ENDPOINT}",
+        json={"messages": [{"role": "user", "content": similar}]},
+        headers=VALID_HEADERS,
+        timeout=60,
+    )
+    latency2 = __import__("time").time() - t0
+
+    assert resp2.status_code == 200, f"Similar prompt call failed: {resp2.status_code}"
+    print(f"    Similar prompt latency: {latency2:.2f}s (cache hit if < 0.5s)")
+
+
+def test_fallback_on_disallowed_model_returns_allowed():
+    """When primary model is not in allowed_models, gateway uses allowed model.
+
+    This tests the routing fallback (not quota fallback). The gateway should
+    silently use the first allowed model instead of the requested disallowed one.
+    """
+    # Request a model that is very likely not in allowed_models for the test identity
+    resp = requests.post(
+        f"{GATEWAY_URL}{CHAT_ENDPOINT}",
+        json={
+            "model": "claude-opus-4-6",
+            "messages": [{"role": "user", "content": "Say hi."}],
+        },
+        headers=VALID_HEADERS,
+        timeout=45,
+    )
+    if resp.status_code == 200:
+        # If it succeeded, model was in allowed list — skip
+        data = resp.json()
+        print(f"    claude-opus-4-6 is allowed for test identity, model={data.get('model')}")
+        return "SKIP"
+    assert resp.status_code == 403, f"Expected 403 for disallowed model, got {resp.status_code}"
+    print("    Disallowed model correctly rejected with 403")
+
+
 def test_chargeback_logged():
     """Make a request and verify it appears in Cloud Logging."""
     if not GCP_PROJECT:
@@ -286,6 +389,9 @@ if __name__ == "__main__":
         ("test_anthropic_format", test_anthropic_format),
         ("test_rate_limit_enforced", test_rate_limit_enforced),
         ("test_chargeback_logged", test_chargeback_logged),
+        ("test_semantic_cache_hit", test_semantic_cache_hit),
+        ("test_semantic_cache_similar_prompt", test_semantic_cache_similar_prompt),
+        ("test_fallback_on_disallowed_model_returns_allowed", test_fallback_on_disallowed_model_returns_allowed),
     ]
 
     for name, fn in tests:

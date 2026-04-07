@@ -135,120 +135,145 @@ Terraform creates all resources in one pass (~5–8 minutes). At the end, it out
 ```
 gateway_url           = "https://10.100.0.5"    ← internal ALB IP (what your apps call)
 service_ext_url       = "https://ai-gateway-service-ext-xxx.run.app"
-admin_api_url         = "https://ai-gateway-admin-api-xxx.run.app"  ← Admin API
 artifact_registry_url = "us-central1-docker.pkg.dev/your-project/ai-gateway"
 bigquery_table        = "your-project.ai_gateway.usage_events"
 ```
 
 Note the `gateway_url` — this is what your upstream apps call.
-Note the `admin_api_url` — this is what you use to manage callers.
-
-Retrieve the Admin API key (sensitive, not shown by default):
-
-```bash
-terraform output -raw admin_api_key
-```
-
-Store both values — you'll need them in the next step.
 
 ---
 
 ## Step 7 — Provision caller access
 
-Each caller needs a record in the identity registry before it can use the gateway. The **Admin API** is the primary way to manage this — no console access, no scripts, no YAML editing required.
+Each caller needs a record in the identity registry before it can use the gateway. Use `scripts/seed_identities.py` — a CLI that talks directly to Firestore.
 
-Set your Admin API URL and key from Step 6:
+**Prerequisites:**
 
 ```bash
-export ADMIN_URL=$(terraform -chdir=infra output -raw admin_api_url)
-export ADMIN_KEY=$(terraform -chdir=infra output -raw admin_api_key)
+pip install google-cloud-firestore
+gcloud auth application-default login
+export GOOGLE_CLOUD_PROJECT=YOUR_PROJECT_ID
 ```
 
 ### Onboard a service account (AI app or agentic workflow)
 
 ```bash
-curl -X POST $ADMIN_URL/callers \
-  -H "x-admin-api-key: $ADMIN_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "identity": "my-ai-app@your-project.iam.gserviceaccount.com",
-    "tenant": "search-team",
-    "display_name": "Search & Recommendations App",
-    "allowed_models": ["gemini-2.5-pro", "gemini-2.5-flash", "claude-sonnet-4-6"],
-    "rate_limit_rpm": 200,
-    "rate_limit_tpm": 2000000,
-    "labels": {"env": "prod", "cost_center": "CC-001", "team": "search"}
-  }'
+python scripts/seed_identities.py create \
+  --identity my-ai-app@your-project.iam.gserviceaccount.com \
+  --tenant search-team \
+  --models gemini-3.1-pro-preview,gemini-3-flash-preview,claude-sonnet-4-6 \
+  --rpm 200 --tpm 2000000 \
+  --labels '{"env":"prod","cost_center":"CC-001","team":"search"}'
 ```
 
 ### Onboard a human user (developer or interactive app)
 
 ```bash
-curl -X POST $ADMIN_URL/callers \
-  -H "x-admin-api-key: $ADMIN_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "identity": "alice@your-company.com",
-    "tenant": "platform-team",
-    "display_name": "Alice (Platform Engineer)",
-    "allowed_models": ["gemini-2.5-flash"],
-    "rate_limit_rpm": 50,
-    "rate_limit_tpm": 100000,
-    "labels": {"env": "dev", "cost_center": "CC-002", "team": "platform"}
-  }'
+python scripts/seed_identities.py create \
+  --identity alice@your-company.com \
+  --tenant platform-team \
+  --models gemini-3-flash-preview \
+  --rpm 50 --tpm 100000 \
+  --labels '{"env":"dev","cost_center":"CC-002","team":"platform"}'
 ```
 
 ### Caller fields reference
 
 | Field | Required | Description |
 |---|---|---|
-| `identity` | yes | IAP email — service account or user email |
-| `tenant` | yes | Billing group / team name |
-| `display_name` | no | Human-readable label for your reference |
-| `enabled` | no | `true` (default) or `false` to block immediately |
-| `allowed_models` | no | List of model IDs — defaults to `["gemini-2.5-flash"]` |
-| `rate_limit_rpm` | no | Max requests per minute — defaults to global default |
-| `rate_limit_tpm` | no | Max tokens per minute — defaults to global default |
-| `labels` | no | Custom key-value pairs on every chargeback log entry |
+| `--identity` | yes | IAP email — service account or user email |
+| `--tenant` | yes | Billing group / team name |
+| `--models` | no | Comma-separated allowed model IDs (default: `gemini-3-flash-preview`) |
+| `--rpm` | no | Max requests per minute (default: 20) |
+| `--tpm` | no | Max tokens per minute (default: 100000) |
+| `--labels` | no | JSON labels added to every chargeback log entry |
 
-### List, update, and remove callers
+### List, update, disable, and remove callers
 
 ```bash
 # List all callers
-curl $ADMIN_URL/callers -H "x-admin-api-key: $ADMIN_KEY"
+python scripts/seed_identities.py list
 
 # Filter by tenant
-curl "$ADMIN_URL/callers?tenant=search-team" -H "x-admin-api-key: $ADMIN_KEY"
+python scripts/seed_identities.py list --tenant search-team
 
-# Get a specific caller  ({id} = email with @ → _at_ and . → _)
-curl $ADMIN_URL/callers/my-ai-app_at_your-project_iam_gserviceaccount_com \
-  -H "x-admin-api-key: $ADMIN_KEY"
+# Show only disabled callers
+python scripts/seed_identities.py list --disabled-only
 
-# Update specific fields (rate limits, models, labels, enabled status)
-curl -X PATCH $ADMIN_URL/callers/{id} \
-  -H "x-admin-api-key: $ADMIN_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"rate_limit_rpm": 500, "allowed_models": ["gemini-2.5-pro", "gemini-2.5-flash", "claude-sonnet-4-6"]}'
+# Get a specific caller's full config
+python scripts/seed_identities.py get \
+  --identity my-ai-app@your-project.iam.gserviceaccount.com
+
+# Update rate limits and models
+python scripts/seed_identities.py update \
+  --identity my-ai-app@your-project.iam.gserviceaccount.com \
+  --rpm 500 \
+  --models gemini-3.1-pro-preview,gemini-3-flash-preview,claude-sonnet-4-6
 
 # Disable a caller (takes effect immediately — no cache delay)
-curl -X PATCH $ADMIN_URL/callers/{id} \
-  -H "x-admin-api-key: $ADMIN_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"enabled": false}'
+python scripts/seed_identities.py disable \
+  --identity my-ai-app@your-project.iam.gserviceaccount.com
+
+# Re-enable
+python scripts/seed_identities.py enable \
+  --identity my-ai-app@your-project.iam.gserviceaccount.com
 
 # Remove a caller permanently
-curl -X DELETE $ADMIN_URL/callers/{id} -H "x-admin-api-key: $ADMIN_KEY"
+python scripts/seed_identities.py delete \
+  --identity my-ai-app@your-project.iam.gserviceaccount.com
 ```
 
-All changes take effect within 60 seconds (identity cache TTL).
+All changes take effect within 60 seconds (identity cache TTL). Disabled status takes effect immediately.
 
-> **Bulk onboarding** — for large initial deployments, edit `gateway-config.yaml` at the repo root
-> and run `python scripts/apply_config.py --project YOUR_PROJECT_ID --dry-run` to preview,
-> then without `--dry-run` to apply. Terraform also syncs this file on every `terraform apply`.
+> **Preview before writing** — add `--dry-run` to any command to see what would happen without touching Firestore.
 
 > **Auto-provision mode** — set `identity_auto_provision = true` in `terraform.tfvars` and re-apply.
 > Any IAP-authenticated caller gets default limits automatically on their first request.
-> Use this for open internal developer platforms; tune individual callers via the Admin API afterward.
+> Tune individual callers with `seed_identities.py update` afterward.
+
+### Configuring per-caller fallback chains (PT & quota resilience)
+
+When Vertex AI returns a 429 (quota exceeded), the gateway walks an ordered fallback chain of models before returning an error. You configure this at onboarding:
+
+```bash
+# Enterprise caller with PT primary and pay-as-you-go fallbacks
+python scripts/seed_identities.py create \
+  --identity enterprise-app@your-project.iam.gserviceaccount.com \
+  --tenant acme-corp \
+  --models gemini-3.1-pro-preview \
+  --fallback-models "gemini-3-flash-preview,gemini-2.5-flash" \
+  --rpm 500 --tpm 5000000 \
+  --labels '{"tier":"enterprise","cost_center":"CC-001"}'
+```
+
+The `--fallback-models` flag takes a comma-separated ordered list. The gateway tries:
+1. Primary model (`--models`) first
+2. Each `--fallback-models` entry in order
+3. Any remaining `allowed_models` not already in the chain
+
+**Two 429 types are handled differently:**
+- **PT quota exhausted** — `"Exceeded the Provisioned Throughput"` — skipped immediately (retrying won't help)
+- **Shared quota (pay-as-you-go) 429** — transient, gateway tries next in chain
+
+Non-quota errors (auth failures, bad requests) fail fast — the gateway does not walk the fallback chain for these.
+
+**Update fallback chains anytime without a restart:**
+```bash
+python scripts/seed_identities.py update \
+  --identity enterprise-app@your-project.iam.gserviceaccount.com \
+  --fallback-models "gemini-3.1-pro-preview,gemini-3-flash-preview,gemini-2.5-pro"
+```
+Changes take effect within 60 seconds (identity cache TTL).
+
+**Provisioned Throughput tier allocation pattern:**
+
+| Caller tier | `--models` (primary) | `--fallback-models` |
+|---|---|---|
+| Enterprise | `gemini-3.1-pro-preview` (PT) | `gemini-3-flash-preview,gemini-2.5-pro` |
+| Standard | `gemini-3-flash-preview` | `gemini-2.5-flash,gemini-2.5-flash-lite` |
+| Dev/test | `gemini-2.5-flash-lite` | *(none)* |
+
+Enterprise callers consume your PT capacity first. When PT is exhausted, they fall automatically to pay-as-you-go — no interruption to the caller. Usage for each tier is tracked separately via `custom_labels` in BigQuery.
 
 ---
 
@@ -563,36 +588,30 @@ ORDER BY tokens DESC;
 
 ## Managing Access
 
-### Update a caller's allowed models or rate limits
+Use `scripts/seed_identities.py` for all day-to-day caller management. See [Step 7](#step-7--provision-caller-access) for the full command reference.
 
-Open [Firestore Console](https://console.cloud.google.com/firestore) → database `(default)` → collection `identities`.
+You can also edit records directly in the [Firestore Console](https://console.cloud.google.com/firestore) → collection `identities`. The document ID is the IAP email with `@` → `_at_` and `.` → `_`.
 
-Find the document for the caller (document ID is the email with `@` replaced by `_at_` and `.` by `_`).
-
-Edit any field directly in the console. Changes take effect within 60 seconds (the identity cache TTL).
-
-Or update via the CLI:
+### Query usage logs
 
 ```bash
-# Increase rate limit for a service account
-python scripts/seed_identities.py \
-    --project YOUR_PROJECT_ID \
-    --identity my-ai-app@your-project.iam.gserviceaccount.com \
-    --tenant search-team \
-    --models "gemini-2.5-pro,gemini-2.5-flash,claude-sonnet-4-6,claude-opus-4-6" \
-    --rpm 500 \
-    --labels '{"env":"prod","cost_center":"CC-001","team":"search"}'
+pip install google-cloud-bigquery
+export GOOGLE_CLOUD_PROJECT=YOUR_PROJECT_ID
+
+# Today's token usage by caller
+python scripts/query_usage.py summary
+
+# This month's top spenders
+python scripts/query_usage.py top --days 30
+
+# Last 50 requests for a specific caller
+python scripts/query_usage.py tail --limit 50 \
+  --identity my-ai-app@your-project.iam.gserviceaccount.com
+
+# Custom SQL (use {table} as a placeholder for the usage table)
+python scripts/query_usage.py sql \
+  --query "SELECT model, COUNT(*) as n, SUM(total_tokens) as tokens FROM {table} WHERE DATE(timestamp)=CURRENT_DATE() GROUP BY model ORDER BY tokens DESC"
 ```
-
-### Disable a caller temporarily
-
-In Firestore, set `enabled = false` on the identity document. The caller receives
-`403 Access disabled` immediately (no cache — disabled status is always live).
-
-### Remove a caller
-
-Delete the identity document from Firestore. The caller will receive `403 Not registered`
-on their next request (after the 60-second cache TTL expires).
 
 ---
 

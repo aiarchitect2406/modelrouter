@@ -42,7 +42,8 @@ _jwks_cache: dict = {"keys": None, "expiry": 0}
 # Default policy for auto-provisioned identities
 _DEFAULT_POLICY = {
     "enabled": True,
-    "allowed_models": ["gemini-2.5-flash"],   # conservative default
+    "allowed_models": ["gemini-3-flash-preview"],
+    "fallback_models": [],   # populated per-caller during onboarding
     "rate_limit_rpm": int(os.environ.get("DEFAULT_RPM", "20")),
     "rate_limit_tpm": int(os.environ.get("DEFAULT_TPM", "100000")),
     "custom_labels": {},

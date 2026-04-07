@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from identity_registry import IdentityRegistry, verify_iap_jwt
 from rate_limiter import RateLimiter
 from classifier import Classifier
-from llm_client import LLMClient, parse_anthropic_request, parse_vertex_request
+from llm_client import LLMClient, parse_anthropic_request, parse_vertex_request, is_quota_error, is_pt_quota_error
 from model_armor_guard import ModelArmorGuard
 from chargeback import ChargebackLogger
 from semantic_cache import SemanticCache
@@ -84,7 +84,9 @@ def _init_singletons():
             _llm = LLMClient(PROJECT, REGION)
             _chargeback = ChargebackLogger()
             _armor = ModelArmorGuard.from_env()
-            _cache = SemanticCache(PROJECT, REGION)
+            _cache = SemanticCache(PROJECT, REGION) \
+                if os.environ.get("ENABLE_SEMANTIC_CACHE", "true").lower() == "true" \
+                else None
             logger.info("HTTP gateway singletons initialised (project=%s, region=%s)", PROJECT, REGION)
 
 
@@ -101,6 +103,72 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):  # suppress default access log
         pass
+
+    def _call_with_fallback(self, model_id: str, messages: list, max_tokens: int,
+                            idd: dict, prompt_text: str):
+        """Call a model and walk the fallback chain on quota (429) errors.
+
+        Fallback chain resolution (in priority order):
+          1. idd["fallback_models"]  — ISV-configured ordered fallback list
+          2. remaining allowed_models — any other permitted model, in order
+
+        Behaviour by error type:
+          - Quota / 429 (pay-as-you-go OR PT exhausted): try next in chain
+          - PT-specific 429: logged distinctly, skip immediately (retry won't help)
+          - Any other error (auth, bad request, model error): fail fast, no fallback
+
+        Returns (response, response_text) on success, or (None, None) after
+        sending an error response if all models are exhausted.
+        """
+        allowed_models = idd.get("allowed_models", [])
+        # Ordered fallback chain: dedicated list first, then remaining allowed models
+        dedicated_fallbacks = idd.get("fallback_models", [])
+        additional_fallbacks = [m for m in allowed_models if m != model_id and m not in dedicated_fallbacks]
+        fallback_chain = [model_id] + dedicated_fallbacks + additional_fallbacks
+
+        last_exc = None
+        for attempt, try_model in enumerate(fallback_chain):
+            try:
+                response = _llm.call(try_model, messages, max_tokens)
+                response_text = _llm.get_response_text(response)
+                if attempt > 0:
+                    logger.info("Fallback succeeded on model=%s after %d attempt(s)", try_model, attempt)
+                if _cache and prompt_text and response_text:
+                    _cache.store(prompt_text, response_text)
+                return response, response_text
+
+            except Exception as exc:
+                last_exc = exc
+                if is_quota_error(exc):
+                    reason = "PT quota exhausted" if is_pt_quota_error(exc) else "quota/rate-limit"
+                    if attempt < len(fallback_chain) - 1:
+                        next_model = fallback_chain[attempt + 1]
+                        logger.warning(
+                            "model=%s %s (attempt %d/%d), falling back to %s. Error: %s",
+                            try_model, reason, attempt + 1, len(fallback_chain), next_model, exc,
+                        )
+                    else:
+                        logger.error(
+                            "model=%s %s and fallback chain exhausted (%d model(s) tried). Error: %s",
+                            try_model, reason, len(fallback_chain), exc,
+                        )
+                else:
+                    # Non-quota error: fail immediately, fallback won't help
+                    logger.error("model=%s non-quota error, not falling back: %s", try_model, exc)
+                    self.send_response_body(
+                        502, json.dumps({"error": f"LLM backend error: {exc}"}).encode()
+                    )
+                    return None, None
+
+        # All models in chain exhausted due to quota errors
+        self.send_response_body(
+            429, json.dumps({
+                "error": "All models quota-exhausted. Fallback chain failed.",
+                "models_tried": fallback_chain,
+                "retry_after": 60,
+            }).encode()
+        )
+        return None, None
 
     def send_response_body(self, status: int, body: bytes, content_type: str = "application/json"):
         self.send_response(status)
@@ -262,32 +330,11 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 response_text = cached_response
                 logger.info("Serving from semantic cache")
             else:
-                try:
-                    response = _llm.call(model_id, messages, max_tokens)
-                    response_text = _llm.get_response_text(response)
-                    if _cache and prompt_text and response_text:
-                        _cache.store(prompt_text, response_text)
-                except Exception as exc:
-                    logger.warning("LLM call failed for model=%s: %s. Trying fallback...", model_id, exc)
-                    fallback_model = None
-                    for m in allowed_models:
-                        if m != model_id:
-                            fallback_model = m
-                            break
-                    if fallback_model:
-                        logger.info("Using fallback model: %s", fallback_model)
-                        try:
-                            response = _llm.call(fallback_model, messages, max_tokens)
-                            model_id = fallback_model # update model_id for logging/response
-                            response_text = _llm.get_response_text(response)
-                            if _cache and prompt_text and response_text:
-                                _cache.store(prompt_text, response_text)
-                        except Exception as exc2:
-                             self.send_response_body(502, json.dumps({"error": f"LLM backend error (fallback failed): {exc2}"}).encode())
-                             return
-                    else:
-                        self.send_response_body(502, json.dumps({"error": f"LLM backend error: {exc}"}).encode())
-                        return
+                response, response_text = self._call_with_fallback(
+                    model_id, messages, max_tokens, idd, prompt_text
+                )
+                if response is None and response_text is None:
+                    return  # error already sent
             if _armor:
                 safe, _ = _armor.check_response(response_text)
                 if not safe:

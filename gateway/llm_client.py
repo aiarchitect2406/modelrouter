@@ -19,12 +19,47 @@ import os
 import re
 import uuid
 
+import requests
 import yaml
+import google.auth
+import google.auth.transport.requests
 from google import genai
 from google.genai.types import Content, GenerateContentConfig, Part
 from anthropic import AnthropicVertex
 
 logger = logging.getLogger(__name__)
+
+
+# ── Quota / 429 error detection ──────────────────────────────────────────────
+
+def is_quota_error(exc: Exception) -> bool:
+    """Return True if the exception is a Vertex AI quota / rate-limit error (HTTP 429).
+
+    Catches both pay-as-you-go shared quota exhaustion and Provisioned Throughput
+    quota exhaustion. These are the only cases where trying a fallback model makes
+    sense — all other errors (auth, bad request, model error) should fail fast.
+    """
+    msg = str(exc).lower()
+    return (
+        "resource exhausted" in msg
+        or "429" in msg
+        or "quota" in msg
+        or "rate limit" in msg
+        or "too many requests" in msg
+    )
+
+
+def is_pt_quota_error(exc: Exception) -> bool:
+    """Return True if the 429 is specifically a Provisioned Throughput exhaustion.
+
+    PT quota errors mean reserved capacity is used up. Retrying the same model
+    will not help — the gateway should immediately fall to the next model in the
+    fallback chain rather than applying any backoff.
+
+    PT error message from Vertex AI: "Too many requests. Exceeded the Provisioned Throughput."
+    """
+    msg = str(exc).lower()
+    return "provisioned throughput" in msg or "exceeded the provisioned" in msg
 
 
 # ── Model catalog ────────────────────────────────────────────────────────────
@@ -147,15 +182,98 @@ def _openai_to_anthropic(messages: list[dict]) -> tuple[list[dict], str]:
     return msgs, "\n".join(system_parts)
 
 
+# ── Custom endpoint response wrapper ────────────────────────────────────────
+
+class _OpenAICompatResponse:
+    """Wraps an OpenAI-compatible HTTP response to match the GenAI SDK interface.
+
+    Allows response formatters (to_openai_format, to_anthropic_format, etc.) to
+    work identically whether the response came from Vertex AI or a custom endpoint.
+    """
+
+    def __init__(self, data: dict):
+        choice = data.get("choices", [{}])[0]
+        self.text = choice.get("message", {}).get("content", "")
+        usage = data.get("usage", {})
+        prompt = usage.get("prompt_tokens", 0)
+        completion = usage.get("completion_tokens", 0)
+
+        class _Usage:
+            prompt_token_count = prompt
+            candidates_token_count = completion
+            total_token_count = prompt + completion
+
+        self.usage_metadata = _Usage()
+
+    def __repr__(self):
+        return f"_OpenAICompatResponse(text={self.text[:50]!r})"
+
+
 # ── Response serialisers ─────────────────────────────────────────────────────
 
 class LLMClient:
     """Calls any Vertex AI model and returns a response with usage metadata."""
 
     def __init__(self, project: str, region: str):
+        self._project = project
+        self._region = region
         self._client = genai.Client(vertexai=True, project=project, location=region)
+        # Separate client for models that require the global endpoint (e.g. Gemini 3.x preview)
+        self._global_client = genai.Client(vertexai=True, project=project, location="global")
         self._anthropic_client = AnthropicVertex(region=region, project_id=project)
         self._catalog = _load_model_catalog()
+
+    def _google_client(self, cfg: dict) -> "genai.Client":
+        """Return the appropriate genai Client for this model catalog entry.
+
+        Models with location=global in the catalog (e.g. Gemini 3.x preview)
+        use the global endpoint. All other Google models use the regional client.
+        """
+        if cfg.get("location") == "global":
+            return self._global_client
+        return self._client
+
+    def _call_http(
+        self,
+        endpoint_url: str,
+        model_name: str | None,
+        openai_messages: list[dict],
+        max_tokens: int,
+        use_google_auth: bool = False,
+        auth_token_env: str | None = None,
+    ) -> _OpenAICompatResponse:
+        """Call an OpenAI-compatible HTTP endpoint.
+
+        Used for:
+          - publisher=vertex_endpoint: Vertex AI prediction endpoints (fine-tuned /
+            Model Garden deployed models) with automatic Google service account auth.
+          - publisher=openai_compatible: vLLM on GKE or any OpenAI-compatible server;
+            optional bearer token read from an env var named by auth_token_env.
+
+        The endpoint_url must be the full path to the chat completions API, e.g.:
+          http://vllm-service.ai.svc.cluster.local:8000/v1/chat/completions
+          https://us-central1-aiplatform.googleapis.com/v1/projects/P/locations/L/endpoints/E/chat/completions
+        """
+        payload: dict = {"messages": openai_messages, "max_tokens": max_tokens}
+        if model_name:
+            payload["model"] = model_name
+
+        headers = {"Content-Type": "application/json"}
+
+        if use_google_auth:
+            credentials, _ = google.auth.default(
+                scopes=["https://www.googleapis.com/auth/cloud-platform"]
+            )
+            credentials.refresh(google.auth.transport.requests.Request())
+            headers["Authorization"] = f"Bearer {credentials.token}"
+        elif auth_token_env:
+            token = os.environ.get(auth_token_env, "")
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+
+        resp = requests.post(endpoint_url, json=payload, headers=headers, timeout=120)
+        resp.raise_for_status()
+        return _OpenAICompatResponse(resp.json())
 
     def call(self, model_id: str, openai_messages: list[dict],
              max_tokens: int = 2048):
@@ -168,12 +286,12 @@ class LLMClient:
             raise ValueError(f"Unknown model: {model_id!r}. "
                              f"Available: {list(self._catalog)}")
 
-        vertex_model = cfg["vertex_model"]
         publisher = cfg["publisher"]
 
         if publisher == "google":
+            vertex_model = cfg["vertex_model"]
             contents, system = _openai_to_gemini(openai_messages)
-            return self._client.models.generate_content(
+            return self._google_client(cfg).models.generate_content(
                 model=vertex_model,
                 contents=contents,
                 config=GenerateContentConfig(
@@ -191,8 +309,27 @@ class LLMClient:
             if system:
                 kwargs["system"] = [{"type": "text", "text": system}]
             return self._anthropic_client.messages.create(**kwargs)
+        elif publisher == "vertex_endpoint":
+            return self._call_http(
+                endpoint_url=cfg["endpoint_url"],
+                model_name=cfg.get("model_name"),
+                openai_messages=openai_messages,
+                max_tokens=max_tokens,
+                use_google_auth=True,
+            )
+        elif publisher == "openai_compatible":
+            return self._call_http(
+                endpoint_url=cfg["endpoint_url"],
+                model_name=cfg.get("model_name"),
+                openai_messages=openai_messages,
+                max_tokens=max_tokens,
+                use_google_auth=False,
+                auth_token_env=cfg.get("auth_token_env"),
+            )
         else:
-            # Meta Llama and Mistral: Vertex MaaS accepts OpenAI-compatible format
+            # Meta Llama, Mistral, AI21, and other Vertex MaaS models:
+            # Vertex MaaS accepts OpenAI-compatible format via the GenAI SDK.
+            vertex_model = cfg["vertex_model"]
             return self._client.models.generate_content(
                 model=vertex_model,
                 contents=openai_messages,
@@ -201,17 +338,21 @@ class LLMClient:
 
     def call_stream(self, model_id: str, openai_messages: list[dict],
                     max_tokens: int = 2048):
-        """Call the specified model and yield chunks from the GenAI response stream."""
+        """Call the specified model and yield chunks from the GenAI response stream.
+
+        For vertex_endpoint and openai_compatible publishers, falls back to a
+        non-streaming call and yields the full response as a single chunk.
+        """
         cfg = self._catalog.get(model_id)
         if not cfg:
             raise ValueError(f"Unknown model: {model_id!r}")
 
-        vertex_model = cfg["vertex_model"]
         publisher = cfg["publisher"]
 
         if publisher == "google":
+            vertex_model = cfg["vertex_model"]
             contents, system = _openai_to_gemini(openai_messages)
-            return self._client.models.generate_content_stream(
+            return self._google_client(cfg).models.generate_content_stream(
                 model=vertex_model,
                 contents=contents,
                 config=GenerateContentConfig(
@@ -229,7 +370,18 @@ class LLMClient:
             if system:
                 kwargs["system"] = [{"type": "text", "text": system}]
             return self._anthropic_client.messages.stream(**kwargs)
+        elif publisher in ("vertex_endpoint", "openai_compatible"):
+            # Yield the full response as a single chunk for custom endpoints.
+            response = self.call(model_id, openai_messages, max_tokens)
+
+            class _SingleChunk:
+                text = response.text
+                candidates = [type("C", (), {"finish_reason": "stop"})()]
+
+            return iter([_SingleChunk()])
         else:
+            # Meta Llama, Mistral, AI21 MaaS
+            vertex_model = cfg["vertex_model"]
             return self._client.models.generate_content_stream(
                 model=vertex_model,
                 contents=openai_messages,
