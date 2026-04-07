@@ -216,6 +216,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
         else:
             target_models = allowed_models if allowed_models else list(_classifier._catalog.keys())
             intent, model_id = _classifier.classify(prompt, target_models)
+            
+        logger.info(">>> [ROUTING DECISION] Identity: %s | Intent: %s | Selected Model: %s", identity, intent, model_id)
 
         # Check if streaming requested
         stream_requested = payload.get("stream", False)

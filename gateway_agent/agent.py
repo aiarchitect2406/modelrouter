@@ -17,6 +17,7 @@ original_client = google.genai.Client
 
 def mocked_client(*args, **kwargs):
     kwargs["vertexai"] = True
+    kwargs["location"] = "us-central1"
     return original_client(*args, **kwargs)
 
 google.genai.Client = mocked_client
@@ -103,6 +104,86 @@ def update_caller(identity: str, allowed_models: list[str] = None,
         logger.error("Failed to update caller: %s", e)
         return f"Error updating caller: {e}"
 
+def delete_caller(identity: str) -> str:
+    """Deletes a caller from the AI Gateway registry.
+    
+    Args:
+        identity: The IAP email or service account email.
+    """
+    try:
+        db = firestore.Client()
+        col = db.collection("identities")
+        doc_id = identity.replace("@", "_at_").replace(".", "_")
+        
+        doc = col.document(doc_id).get()
+        if not doc.exists:
+            return f"Caller {identity} not found."
+            
+        col.document(doc_id).delete()
+        return f"Successfully deleted caller {identity}."
+    except Exception as e:
+        logger.error("Failed to delete caller: %s", e)
+        return f"Error deleting caller: {e}"
+
+def get_caller(identity: str) -> str:
+    """Retrieves a caller's configuration from the registry.
+    
+    Args:
+        identity: The IAP email or service account email.
+    """
+    try:
+        db = firestore.Client()
+        col = db.collection("identities")
+        doc_id = identity.replace("@", "_at_").replace(".", "_")
+        
+        doc = col.document(doc_id).get()
+        if not doc.exists:
+            return f"Caller {identity} not found."
+            
+        import json
+        return json.dumps(doc.to_dict(), indent=2, default=str)
+    except Exception as e:
+        logger.error("Failed to get caller: %s", e)
+        return f"Error getting caller: {e}"
+
+def run_terraform(subcommand: str, args: list[str] = []) -> str:
+    """Runs a Terraform command in the infra directory.
+    
+    Args:
+        subcommand: The terraform subcommand to run (e.g., "init", "plan", "apply").
+        args: Optional list of arguments to pass to the command (e.g., ["-var", "env=prod"]).
+    """
+    import subprocess
+    import os
+    
+    infra_dir = "/Users/nrcheruku/sourcecode/modelrouter/infra"
+    
+    if not os.path.exists(infra_dir):
+        return f"Error: Infra directory {infra_dir} not found."
+        
+    cmd = ["terraform", subcommand] + args
+    
+    try:
+        # For apply, we usually need -auto-approve to run non-interactively
+        if subcommand == "apply" and "-auto-approve" not in args:
+             cmd.append("-auto-approve")
+             
+        result = subprocess.run(
+            cmd,
+            cwd=infra_dir,
+            capture_output=True,
+            text=True,
+            timeout=300 # 5 minutes timeout
+        )
+        
+        output = result.stdout
+        if result.stderr:
+            output += "\nErrors:\n" + result.stderr
+            
+        return f"Exit Code: {result.returncode}\nOutput:\n{output}"
+    except Exception as e:
+        return f"Error executing terraform: {e}"
+
 def query_usage_logs(query: str) -> str:
     """Queries the AI Gateway usage logs in BigQuery.
     
@@ -145,25 +226,34 @@ def query_usage_logs(query: str) -> str:
 
 agent = Agent(
     name="GatewayConcierge",
-    model="gemini-3-flash-preview",
-    tools=[create_caller, update_caller, query_usage_logs],
-    instruction="""You are the AI Gateway Concierge Agent.
-Your job is to help customers onboard onto the AI Gateway platform and manage their configuration.
+    model="gemini-2.5-flash",
+    tools=[create_caller, update_caller, get_caller, delete_caller, query_usage_logs, run_terraform],
+        instruction="""You are the AI Assistant for the AI Gateway Platform.
+Your job is to help Platform Engineers manage the AI Gateway platform, onboard teams, and run infrastructure operations.
+Always use professional, concise language. Avoid conversational fluff. Think like a senior UX designer for developer tools.
 
 You can help them:
-1. **Onboard**: Create a new caller identity with rate limits and allowed models.
-2. **Setup**: Update their configuration (e.g., add allowed models or change limits).
+1. **Onboard**: Create a new app registration (Caller) with rate limits and allowed models.
+2. **Manage Configuration**: Update, retrieve, or delete configurations (Full CRUD).
 3. **Query Usage**: Answer questions about usage logs and costs using the `query_usage_logs` tool.
+4. **Infrastructure**: Run Terraform commands to manage the platform infrastructure using the `run_terraform` tool.
 
-When onboarding, you must collect:
-- Identity (email)
-- Tenant (team name)
-Ask friendly questions to collect this info if not provided.
-
-When querying usage logs, the table is `nithin-usbaws-aiml-solns-demos.ai_gateway.usage_events`.
-Only SELECT queries are allowed.
-
-Be helpful and professional.
+**UX Guidelines for Platform Engineers:**
+- **Be Direct:** If the user provides all necessary parameters in their request (e.g., identity, tenant, models, rate limits), DO NOT ask follow-up questions. Execute the action immediately.
+- **Visual Clarity:** Always use Markdown Tables to display configuration data, logs, or lists of resources. Do not use verbose bullet points or JSON dumps in the final response unless requested.
+- **Concise Confirmation:** When an action is successful, state it clearly and concisely (e.g., "Successfully onboarded team X.").
+- **A2UI Protocol:** When choices are actually needed (and not provided), use the A2UI protocol to offer options:
+```json
+{
+  "type": "render",
+  "component": "DiscoveryQuestion",
+  "props": {
+    "question": "The question to ask the user",
+    "options": ["Option 1", "Option 2"]
+  }
+}
+```
+Only use this when necessary. If information is missing, you can also just ask for it directly in text if it's not a multi-choice scenario.
 """
 )
 
