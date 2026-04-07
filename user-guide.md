@@ -4,6 +4,29 @@ This guide walks you through deploying Model Router on Google Cloud, provisionin
 
 ---
 
+## Table of Contents
+
+**Deployment steps**
+- [Prerequisites](#prerequisites)
+- [Step 1 — Clone the repository](#step-1--clone-the-repository)
+- [Step 2 — Enable required APIs](#step-2--enable-required-apis)
+- [Step 3 — Configure IAP credentials](#step-3--configure-iap-credentials)
+- [Step 4 — Build and push the container image](#step-4--build-and-push-the-container-image)
+- [Step 5 — Configure Terraform](#step-5--configure-terraform)
+- [Step 6 — Deploy](#step-6--deploy)
+- [Step 7 — Provision caller access](#step-7--provision-caller-access)
+- [Step 8 — Send your first request](#step-8--send-your-first-request)
+- [Step 9 — Customize model routing](#step-9--customize-model-routing)
+- [Step 10 — View billing and usage](#step-10--view-billing-and-usage)
+
+**Day-to-day operations**
+- [Managing Access](#managing-access)
+- [Enabling Model Armor (Content Safety)](#enabling-model-armor-content-safety)
+- [Enabling Redis for High-Scale Rate Limiting](#enabling-redis-for-high-scale-rate-limiting)
+- [Troubleshooting](#troubleshooting)
+
+---
+
 ## Prerequisites
 
 Before you start, make sure you have:

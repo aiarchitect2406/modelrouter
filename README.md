@@ -5,6 +5,33 @@
 
 ---
 
+## Table of Contents
+
+- [Quick Start](#quick-start--3-steps-to-your-first-llm-call)
+- [Why Model Router?](#why-model-router)
+- [Who this is for](#who-this-is-for)
+- [What you get](#what-you-get)
+- [Deployment model](#deployment-model)
+- [How callers authenticate](#how-callers-authenticate)
+- [What app developers do](#what-app-developers-do)
+- [Supported models](#supported-models)
+- [Provisioned Throughput & Smart Fallback](#provisioned-throughput--smart-fallback)
+- [Semantic Caching](#semantic-caching)
+- [Custom Models and Fine-tuned Endpoints](#custom-models-and-fine-tuned-endpoints)
+- [How model routing works](#how-model-routing-works)
+- [Billing and chargeback](#billing-and-chargeback)
+- [Managing callers](#managing-callers)
+- [Architecture](#architecture)
+- [Deployment topologies](#deployment-topologies)
+- [What Terraform deploys](#what-terraform-deploys)
+- [Optional capabilities](#optional-capabilities)
+- [Performance characteristics](#performance-characteristics)
+- [Multi-tenancy and isolation](#multi-tenancy-and-isolation)
+- [Limitations and known constraints](#limitations-and-known-constraints)
+- [Deployment guide](#deployment-guide)
+
+---
+
 ## Quick Start — 3 steps to your first LLM call
 
 ```bash
