@@ -412,7 +412,7 @@ Callers use the same OpenAI SDK API — they never know whether the model runs o
 
 ## How model routing works
 
-When a caller omits the `model` field, the gateway classifies the prompt using Gemini 2.5 Flash Lite and routes to the best available model from the caller's allowed list:
+When a caller omits the `model` field, the gateway classifies the prompt using **Gemini 3.1 Flash-Lite** (global endpoint) and routes to the best available model from the caller's allowed list:
 
 | Intent | Example prompts | Default model |
 |---|---|---|
@@ -563,7 +563,7 @@ flowchart TD
     end
 
     subgraph vertex["Vertex AI · Model Garden"]
-        M1["Gemini 2.5 Pro / Flash"]
+        M1["Gemini 3.x / 2.5 Pro / Flash"]
         M2["Claude Sonnet · Opus · Haiku"]
         M3["Llama 4 / 3.3"]
         M4["Mistral · Codestral · Jamba"]
@@ -744,7 +744,7 @@ No code changes — Terraform provisions Redis and updates the service configura
 
 ## Performance characteristics
 
-All numbers are gateway-added latency only — Vertex AI and model inference time are not included.
+All numbers are gateway-added latency only — Vertex AI model inference time is not included.
 
 | Operation | Typical latency |
 |---|---|
@@ -752,16 +752,20 @@ All numbers are gateway-added latency only — Vertex AI and model inference tim
 | Identity lookup (Firestore, cache miss) | ~10ms |
 | Rate limit check (Firestore atomic increment) | ~15ms |
 | Rate limit check (Redis) | <1ms |
-| Semantic cache hit | ~5ms |
-| Intent classification (Gemini 2.5 Flash Lite) | 200–800ms |
-| Total gateway overhead — warm cache, model specified | ~25ms |
-| Total gateway overhead — warm cache, auto-routing | 250–850ms |
+| Semantic cache embedding (`text-embedding-004`) | ~100–200ms |
+| Semantic cache hit (embedding + Firestore vector search) | ~150–250ms |
+| Semantic cache miss (embedding + Firestore miss) | ~150–250ms (LLM then called) |
+| Intent classification (Gemini 3.1 Flash-Lite, global endpoint) | 200–800ms |
+| Total gateway overhead — model specified, semantic cache disabled | ~25ms |
+| Total gateway overhead — model specified, semantic cache enabled | ~175ms |
+| Total gateway overhead — auto-routing, semantic cache enabled | ~375–975ms |
 
 **Notes:**
-- Classification runs only when the caller omits `model`. Specifying a model keeps overhead at ~25ms.
-- Firestore rate limit uses a transaction (read-modify-write), which is slightly slower than a plain read.
+- Classification runs only when the caller omits `model`. Specifying a model skips classification entirely.
+- Semantic caching requires an embedding call (`text-embedding-004`) on every non-streaming request, adding ~100–200ms. On a cache hit, this replaces a full LLM call (~800ms–5s), making it a significant net saving for repetitive workloads. Disable with `ENABLE_SEMANTIC_CACHE=false` on latency-sensitive paths.
+- Firestore rate limit uses a transaction (read-modify-write), slightly slower than a plain read.
 - Redis rate limit check is sub-millisecond (Memorystore, same-region). Recommended for >1,000 RPM.
-- Custom endpoint latency (vertex_endpoint, openai_compatible) depends entirely on the model server; gateway adds ~25ms overhead on top.
+- Custom endpoint latency (`vertex_endpoint`, `openai_compatible`) depends on the model server; gateway adds ~25ms overhead on top.
 
 ---
 
