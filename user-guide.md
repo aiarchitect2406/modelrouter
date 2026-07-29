@@ -1,6 +1,6 @@
 # Model Router — User Guide
 
-This guide walks you through deploying Model Router on Google Cloud, provisioning callers, sending requests, and operating the gateway day-to-day.
+This guide walks you through deploying and operating **Model Router**, an enterprise architecture that repurposes and reuses **Google Cloud Application Load Balancer (ALB) + Service Extensions + Identity-Aware Proxy (IAP)** to solve model routing, zero-trust security, and chargeback on Google Cloud.
 
 ---
 
@@ -184,7 +184,7 @@ export GOOGLE_CLOUD_PROJECT=YOUR_PROJECT_ID
 python scripts/seed_identities.py create \
   --identity my-ai-app@your-project.iam.gserviceaccount.com \
   --tenant search-team \
-  --models gemini-3.1-pro-preview,gemini-3-flash-preview,claude-sonnet-4-6 \
+  --models gemini-3.6-flash,claude-sonnet-5,claude-opus-5,grok-4.20-reasoning \
   --rpm 200 --tpm 2000000 \
   --labels '{"env":"prod","cost_center":"CC-001","team":"search"}'
 ```
@@ -195,7 +195,7 @@ python scripts/seed_identities.py create \
 python scripts/seed_identities.py create \
   --identity alice@your-company.com \
   --tenant platform-team \
-  --models gemini-3-flash-preview \
+  --models gemini-3.6-flash \
   --rpm 50 --tpm 100000 \
   --labels '{"env":"dev","cost_center":"CC-002","team":"platform"}'
 ```
@@ -206,7 +206,7 @@ python scripts/seed_identities.py create \
 |---|---|---|
 | `--identity` | yes | IAP email — service account or user email |
 | `--tenant` | yes | Billing group / team name |
-| `--models` | no | Comma-separated allowed model IDs (default: `gemini-3-flash-preview`) |
+| `--models` | no | Comma-separated allowed model IDs (default: `gemini-3.6-flash`) |
 | `--rpm` | no | Max requests per minute (default: 20) |
 | `--tpm` | no | Max tokens per minute (default: 100000) |
 | `--labels` | no | JSON labels added to every chargeback log entry |
@@ -263,8 +263,8 @@ When Vertex AI returns a 429 (quota exceeded), the gateway walks an ordered fall
 python scripts/seed_identities.py create \
   --identity enterprise-app@your-project.iam.gserviceaccount.com \
   --tenant acme-corp \
-  --models gemini-3.1-pro-preview \
-  --fallback-models "gemini-3-flash-preview,gemini-2.5-flash" \
+  --models claude-sonnet-5 \
+  --fallback-models "gemini-3.6-flash,gemini-3.5-flash-lite" \
   --rpm 500 --tpm 5000000 \
   --labels '{"tier":"enterprise","cost_center":"CC-001"}'
 ```
@@ -284,7 +284,7 @@ Non-quota errors (auth failures, bad requests) fail fast — the gateway does no
 ```bash
 python scripts/seed_identities.py update \
   --identity enterprise-app@your-project.iam.gserviceaccount.com \
-  --fallback-models "gemini-3.1-pro-preview,gemini-3-flash-preview,gemini-2.5-pro"
+  --fallback-models "claude-sonnet-5,gemini-3.6-flash,grok-4.20-reasoning"
 ```
 Changes take effect within 60 seconds (identity cache TTL).
 
@@ -292,9 +292,9 @@ Changes take effect within 60 seconds (identity cache TTL).
 
 | Caller tier | `--models` (primary) | `--fallback-models` |
 |---|---|---|
-| Enterprise | `gemini-3.1-pro-preview` (PT) | `gemini-3-flash-preview,gemini-2.5-pro` |
-| Standard | `gemini-3-flash-preview` | `gemini-2.5-flash,gemini-2.5-flash-lite` |
-| Dev/test | `gemini-2.5-flash-lite` | *(none)* |
+| Enterprise | `claude-sonnet-5` (PT) | `gemini-3.6-flash,grok-4.20-reasoning` |
+| Standard | `gemini-3.6-flash` | `gemini-3.5-flash-lite` |
+| Dev/test | `gemini-3.5-flash-lite` | *(none)* |
 
 Enterprise callers consume your PT capacity first. When PT is exhausted, they fall automatically to pay-as-you-go — no interruption to the caller. Usage for each tier is tracked separately via `custom_labels` in BigQuery.
 
@@ -403,7 +403,7 @@ client = OpenAI(
 response = client.chat.completions.create(
     messages=[{"role": "user", "content": "Write a Python quicksort"}],
     # Omit model to let the gateway route automatically, or specify:
-    # model="gemini-2.5-pro"
+    # model="claude-sonnet-5"
 )
 print(response.choices[0].message.content)
 ```
@@ -434,7 +434,7 @@ client = anthropic.Anthropic(
 )
 
 message = client.messages.create(
-    model="claude-sonnet-4-6",          # or any model in the caller's allowed list
+    model="claude-sonnet-5",          # or any model in the caller's allowed list
     max_tokens=1024,
     system="You are a helpful coding assistant.",
     messages=[{"role": "user", "content": "Explain Python generators"}],
@@ -449,7 +449,7 @@ The gateway returns a response in the Anthropic Messages API format:
   "id": "msg_a1b2c3d4e5f6g7h8i9j0k1l2",
   "type": "message",
   "role": "assistant",
-  "model": "claude-sonnet-4-6",
+  "model": "claude-sonnet-5",
   "content": [{"type": "text", "text": "Python generators are..."}],
   "stop_reason": "end_turn",
   "usage": {"input_tokens": 22, "output_tokens": 287}
@@ -474,7 +474,7 @@ def get_iap_token(audience: str) -> str:
 GATEWAY_IP = "10.100.0.5"
 IAP_AUDIENCE = "YOUR_CLIENT_ID"
 PROJECT_ID = "your-gcp-project"
-REGION = "us-central1"
+REGION = "global"
 
 # Point the GenAI client at the gateway instead of aiplatform.googleapis.com
 client = genai.Client(
@@ -488,7 +488,7 @@ client = genai.Client(
 )
 
 response = client.models.generate_content(
-    model="gemini-2.5-pro",             # or any model in the caller's allowed list
+    model="gemini-3.6-flash",             # or any model in the caller's allowed list
     contents="Write a SQL query to find the top 10 customers by revenue",
     config=types.GenerateContentConfig(
         system_instruction="You are a database expert.",
@@ -531,19 +531,19 @@ no explicit model is requested.
 intents:
   CODE:
     description: "Code generation, debugging, APIs, scripts, SQL"
-    model: gemini-2.5-pro
+    model: claude-sonnet-5
   ANALYSIS:
     description: "Data analysis, research, reasoning, reports"
-    model: gemini-2.5-pro
+    model: grok-4.20-reasoning
   LEGAL_REVIEW:
     description: "Contract review, compliance checks, legal document analysis"
-    model: claude-sonnet-4-6          # ← route legal tasks to Claude
+    model: claude-opus-5          # ← route legal tasks to Claude
   CREATIVE:
     description: "Writing, brainstorming, marketing copy"
-    model: gemini-2.5-flash
+    model: gemini-3.6-flash
   GENERAL:
     description: "Q&A, summarization, translation"
-    model: gemini-2.5-flash
+    model: gemini-3.6-flash
 
 few_shot_examples:
   - user: "Review this NDA for unfavourable indemnification clauses"

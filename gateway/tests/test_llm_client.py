@@ -7,19 +7,16 @@ import pytest
 
 
 SAMPLE_CATALOG = {
-    "gemini-2.5-pro": {"publisher": "google", "vertex_model": "gemini-2.5-pro",
-                        "description": "Most capable"},
-    "gemini-2.5-flash": {"publisher": "google", "vertex_model": "gemini-2.5-flash",
-                          "description": "Fast"},
-    "claude-sonnet-4-6": {"publisher": "anthropic",
-                           "vertex_model": "claude-sonnet-4@20250514",
-                           "description": "Balanced"},
-    "llama-4-maverick": {"publisher": "meta",
-                          "vertex_model": "llama-4-maverick-instruct-maas",
-                          "description": "Meta open model"},
-    "mistral-medium-3": {"publisher": "mistral",
-                          "vertex_model": "mistral-medium-2505",
-                          "description": "Mistral frontier"},
+    "gemini-3.6-flash": {"publisher": "google", "vertex_model": "gemini-3.6-flash", "location": "global",
+                        "description": "Fast multimodal"},
+    "gemini-3.5-flash-lite": {"publisher": "google", "vertex_model": "gemini-3.5-flash-lite", "location": "global",
+                             "description": "Ultra fast"},
+    "claude-sonnet-5": {"publisher": "anthropic", "vertex_model": "claude-sonnet-5", "location": "global",
+                        "description": "Balanced"},
+    "claude-opus-5": {"publisher": "anthropic", "vertex_model": "claude-opus-5", "location": "global",
+                      "description": "Reasoning"},
+    "grok-4.20-reasoning": {"publisher": "xai", "vertex_model": "grok-4.20-reasoning", "location": "global",
+                            "description": "xAI reasoning model"},
 }
 
 SAMPLE_MESSAGES = [
@@ -50,6 +47,7 @@ def llm_client():
         client = LLMClient("test-project", "us-central1")
         client._client = mock_client
         client._anthropic_client = mock_anthropic
+        client._global_anthropic_client = mock_anthropic
         client._catalog = SAMPLE_CATALOG
         return client, mock_client, mock_anthropic
 
@@ -63,22 +61,22 @@ def test_google_model_call(llm_client):
     client, mock_genai, _ = llm_client
     mock_genai.models.generate_content.return_value = _make_mock_response()
 
-    resp = client.call("gemini-2.5-pro", SAMPLE_MESSAGES, max_tokens=512)
+    resp = client.call("gemini-3.6-flash", SAMPLE_MESSAGES, max_tokens=512)
 
     mock_genai.models.generate_content.assert_called_once()
     call_kwargs = mock_genai.models.generate_content.call_args
-    assert call_kwargs.kwargs["model"] == "gemini-2.5-pro"
+    assert call_kwargs.kwargs["model"] == "gemini-3.6-flash"
 
 def test_call_stream(llm_client):
     """call_stream calls generate_content_stream."""
     client, mock_genai, _ = llm_client
     mock_genai.models.generate_content_stream.return_value = iter([_make_mock_response("Chunk")])
 
-    resp = client.call_stream("gemini-2.5-pro", SAMPLE_MESSAGES, max_tokens=512)
+    resp = client.call_stream("gemini-3.6-flash", SAMPLE_MESSAGES, max_tokens=512)
 
     mock_genai.models.generate_content_stream.assert_called_once()
     call_kwargs = mock_genai.models.generate_content_stream.call_args
-    assert call_kwargs.kwargs["model"] == "gemini-2.5-pro"
+    assert call_kwargs.kwargs["model"] == "gemini-3.6-flash"
 
 
 def test_anthropic_model_call(llm_client):
@@ -86,36 +84,25 @@ def test_anthropic_model_call(llm_client):
     client, mock_genai, mock_anthropic = llm_client
     mock_anthropic.messages.create.return_value = _make_mock_response()
 
-    client.call("claude-sonnet-4-6", SAMPLE_MESSAGES)
+    client.call("claude-sonnet-5", SAMPLE_MESSAGES)
 
     # Anthropic calls go through _anthropic_client, not genai
     mock_anthropic.messages.create.assert_called_once()
     call_kwargs = mock_anthropic.messages.create.call_args
-    assert call_kwargs.kwargs["model"] == "claude-sonnet-4-6"
+    assert call_kwargs.kwargs["model"] == "claude-sonnet-5"
     # genai should NOT have been called for an anthropic model
     mock_genai.models.generate_content.assert_not_called()
 
 
-def test_meta_model_call(llm_client):
-    """Meta Llama MaaS passes messages in OpenAI-compatible format."""
+def test_xai_model_call(llm_client):
+    """xAI Grok passes messages in OpenAI-compatible format."""
     client, mock_genai, _ = llm_client
     mock_genai.models.generate_content.return_value = _make_mock_response()
 
-    client.call("llama-4-maverick", SAMPLE_MESSAGES)
+    client.call("grok-4.20-reasoning", SAMPLE_MESSAGES)
 
     call_kwargs = mock_genai.models.generate_content.call_args
-    assert call_kwargs.kwargs["model"] == "llama-4-maverick-instruct-maas"
-
-
-def test_mistral_model_call(llm_client):
-    """Mistral MaaS uses OpenAI-compatible format."""
-    client, mock_genai, _ = llm_client
-    mock_genai.models.generate_content.return_value = _make_mock_response()
-
-    client.call("mistral-medium-3", SAMPLE_MESSAGES)
-
-    call_kwargs = mock_genai.models.generate_content.call_args
-    assert call_kwargs.kwargs["model"] == "mistral-medium-2505"
+    assert call_kwargs.kwargs["model"] == "grok-4.20-reasoning"
 
 
 def test_call_raises_on_unknown_model(llm_client):
@@ -134,7 +121,7 @@ def test_system_message_extracted_for_google(llm_client):
         {"role": "system", "content": "You are a coder."},
         {"role": "user", "content": "Write hello world."},
     ]
-    client.call("gemini-2.5-pro", messages)
+    client.call("gemini-3.6-flash", messages)
 
     call_kwargs = mock_genai.models.generate_content.call_args
     config = call_kwargs.kwargs.get("config")

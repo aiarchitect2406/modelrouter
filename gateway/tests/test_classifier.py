@@ -7,17 +7,17 @@ import pytest
 
 SAMPLE_CONFIG = {
     "model_catalog": {
-        "gemini-2.5-pro": {"publisher": "google", "vertex_model": "gemini-2.5-pro",
-                            "description": "Most capable"},
-        "gemini-2.5-flash": {"publisher": "google", "vertex_model": "gemini-2.5-flash",
-                              "description": "Fast"},
-        "gemini-2.5-flash-lite": {"publisher": "google",
-                                   "vertex_model": "gemini-2.5-flash-lite",
+        "claude-sonnet-5": {"publisher": "anthropic", "vertex_model": "claude-sonnet-5",
+                            "description": "Coding agent"},
+        "gemini-3.6-flash": {"publisher": "google", "vertex_model": "gemini-3.6-flash",
+                             "description": "General fast"},
+        "gemini-3.5-flash-lite": {"publisher": "google",
+                                   "vertex_model": "gemini-3.5-flash-lite",
                                    "description": "Ultra-fast"},
     },
     "intents": {
-        "CODE": {"description": "Programming tasks", "model": "gemini-2.5-pro"},
-        "GENERAL": {"description": "General Q&A", "model": "gemini-2.5-flash"},
+        "CODE": {"description": "Programming tasks", "model": "claude-sonnet-5"},
+        "GENERAL": {"description": "General Q&A", "model": "gemini-3.6-flash"},
     },
     "few_shot_examples": [
         {"user": "Write a Python function", "intent": "CODE"},
@@ -28,7 +28,7 @@ SAMPLE_CONFIG = {
         'Return JSON: {{"intent": "INTENT_NAME"}}'
     ),
     "default_intent": "GENERAL",
-    "classification_model": "gemini-2.5-flash-lite",
+    "classification_model": "gemini-3.5-flash-lite",
     "classification_timeout_seconds": 3,
 }
 
@@ -56,10 +56,10 @@ def test_classify_code_intent(classifier):
         _mock_genai_response('{"intent": "CODE"}')
     )
     intent, model_id = classifier.classify(
-        "Write a sorting algorithm", ["gemini-2.5-pro", "gemini-2.5-flash"]
+        "Write a sorting algorithm", ["claude-sonnet-5", "gemini-3.6-flash"]
     )
     assert intent == "CODE"
-    assert model_id == "gemini-2.5-pro"
+    assert model_id == "claude-sonnet-5"
 
 
 def test_classify_general_intent(classifier):
@@ -67,10 +67,10 @@ def test_classify_general_intent(classifier):
         _mock_genai_response('{"intent": "GENERAL"}')
     )
     intent, model_id = classifier.classify(
-        "What is the weather?", ["gemini-2.5-flash"]
+        "What is the weather?", ["gemini-3.6-flash"]
     )
     assert intent == "GENERAL"
-    assert model_id == "gemini-2.5-flash"
+    assert model_id == "gemini-3.6-flash"
 
 
 def test_classify_falls_back_to_default_on_invalid_json(classifier):
@@ -79,7 +79,7 @@ def test_classify_falls_back_to_default_on_invalid_json(classifier):
         _mock_genai_response("this is not json")
     )
     intent, model_id = classifier.classify(
-        "Some prompt", ["gemini-2.5-flash"]
+        "Some prompt", ["gemini-3.6-flash"]
     )
     assert intent == "GENERAL"
 
@@ -87,24 +87,21 @@ def test_classify_falls_back_to_default_on_invalid_json(classifier):
 def test_classify_falls_back_on_genai_exception(classifier):
     """GenAI exception during classification should gracefully fall back."""
     classifier._mock_genai.models.generate_content.side_effect = Exception("timeout")
-    intent, model_id = classifier.classify("Some prompt", ["gemini-2.5-flash"])
+    intent, model_id = classifier.classify("Some prompt", ["gemini-3.6-flash"])
     assert intent == "GENERAL"
 
 
 def test_classify_falls_back_when_preferred_model_not_allowed(classifier):
-    """If intent prefers gemini-2.5-pro but only flash is allowed, use flash."""
+    """If intent prefers claude-sonnet-5 but only gemini-3.6-flash is allowed, use flash."""
     classifier._mock_genai.models.generate_content.return_value = (
         _mock_genai_response('{"intent": "CODE"}')
     )
-    # CODE intent prefers gemini-2.5-pro, but only flash is allowed
+    # CODE intent prefers claude-sonnet-5, but only flash is allowed
     intent, model_id = classifier.classify(
-        "Write a function", ["gemini-2.5-flash"]
+        "Write a function", ["gemini-3.6-flash"]
     )
     assert intent == "CODE"
-    assert model_id == "gemini-2.5-flash"
-
-
-
+    assert model_id == "gemini-3.6-flash"
 
 
 def test_classify_unknown_intent_falls_back_to_default(classifier):
@@ -112,7 +109,7 @@ def test_classify_unknown_intent_falls_back_to_default(classifier):
     classifier._mock_genai.models.generate_content.return_value = (
         _mock_genai_response('{"intent": "UNKNOWN_INTENT_XYZ"}')
     )
-    intent, _ = classifier.classify("Some prompt", ["gemini-2.5-flash"])
+    intent, _ = classifier.classify("Some prompt", ["gemini-3.6-flash"])
     assert intent == "GENERAL"
 
 

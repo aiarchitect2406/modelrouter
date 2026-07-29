@@ -79,7 +79,7 @@ def _make_identity_doc(enabled=True):
     return {
         "tenant_id": "acme-corp",
         "enabled": enabled,
-        "allowed_models": ["gemini-2.5-pro", "gemini-2.5-flash"],
+        "allowed_models": ["gemini-3.6-flash", "claude-sonnet-5"],
         "rate_limit_rpm": 100,
         "rate_limit_tpm": 500000,
         "custom_labels": {"env": "prod", "cost_center": "CC-001"},
@@ -150,5 +150,61 @@ def test_allowed_model_check(registry):
     registry._collection.document().get.return_value = mock_doc
 
     result = registry.lookup("alice@acme-corp.com")
-    assert "gemini-2.5-pro" in result["allowed_models"]
-    assert "claude-opus-4-6" not in result["allowed_models"]
+    assert "gemini-3.6-flash" in result["allowed_models"]
+    assert "claude-opus-5" not in result["allowed_models"]
+
+
+# ---------------------------------------------------------------------------
+# verify_bearer_token
+# ---------------------------------------------------------------------------
+
+def test_verify_bearer_token_skip_verification(monkeypatch):
+    """If SKIP_IAP_VERIFICATION=true, the token should be returned directly."""
+    monkeypatch.setenv("SKIP_IAP_VERIFICATION", "true")
+    from identity_registry import verify_bearer_token
+    token = "some-mock-email@serviceaccount.com"
+    result = verify_bearer_token(token)
+    assert result == token
+
+
+def test_verify_bearer_token_success(monkeypatch):
+    """Valid OIDC token verification returns the email claim."""
+    monkeypatch.setenv("SKIP_IAP_VERIFICATION", "false")
+    monkeypatch.setenv("BEARER_AUDIENCE", "https://modelrouter-test")
+    
+    from identity_registry import verify_bearer_token
+    
+    mock_id_info = {"email": "agent@my-project.iam.gserviceaccount.com"}
+    with patch("google.oauth2.id_token.verify_oauth2_token", return_value=mock_id_info) as mock_verify:
+        result = verify_bearer_token("valid-jwt-token")
+        
+    assert result == "agent@my-project.iam.gserviceaccount.com"
+    mock_verify.assert_called_once()
+    # Verify first argument is the token, second is a Request instance, and audience is set
+    args, kwargs = mock_verify.call_args
+    assert args[0] == "valid-jwt-token"
+    assert kwargs["audience"] == "https://modelrouter-test"
+
+
+def test_verify_bearer_token_missing_email(monkeypatch):
+    """If the token lacks an email claim, return None."""
+    monkeypatch.setenv("SKIP_IAP_VERIFICATION", "false")
+    from identity_registry import verify_bearer_token
+    
+    mock_id_info = {"sub": "12345"} # missing email
+    with patch("google.oauth2.id_token.verify_oauth2_token", return_value=mock_id_info):
+        result = verify_bearer_token("valid-jwt-token-no-email")
+        
+    assert result is None
+
+
+def test_verify_bearer_token_exception(monkeypatch):
+    """Exceptions raised during OIDC verification are caught and return None."""
+    monkeypatch.setenv("SKIP_IAP_VERIFICATION", "false")
+    from identity_registry import verify_bearer_token
+    
+    with patch("google.oauth2.id_token.verify_oauth2_token", side_effect=ValueError("Token expired")):
+        result = verify_bearer_token("expired-jwt-token")
+        
+    assert result is None
+

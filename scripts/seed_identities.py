@@ -18,7 +18,7 @@ Examples:
         --project my-project \\
         --identity app@my-project.iam.gserviceaccount.com \\
         --tenant search-team \\
-        --models gemini-3-flash-preview,claude-sonnet-4-6 \\
+        --models gemini-3.6-flash,claude-sonnet-5 \\
         --rpm 100 --tpm 500000 \\
         --labels '{"env":"prod","cost_center":"CC-001"}'
 
@@ -38,7 +38,7 @@ Examples:
     python scripts/seed_identities.py update \\
         --project my-project \\
         --identity app@my-project.iam.gserviceaccount.com \\
-        --models gemini-3.1-pro-preview,gemini-3-flash-preview,claude-sonnet-4-6
+        --models gemini-3.6-flash,claude-sonnet-5,claude-opus-5,grok-4.20-reasoning
 
     # Disable a caller
     python scripts/seed_identities.py disable \\
@@ -64,7 +64,7 @@ import sys
 from datetime import datetime, timezone
 
 
-DEFAULT_MODELS = "gemini-3-flash-preview"
+DEFAULT_MODELS = "gemini-3.6-flash"
 
 
 def _safe_id(email: str) -> str:

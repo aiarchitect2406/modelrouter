@@ -221,6 +221,7 @@ class LLMClient:
         # Separate client for models that require the global endpoint (e.g. Gemini 3.x preview)
         self._global_client = genai.Client(vertexai=True, project=project, location="global")
         self._anthropic_client = AnthropicVertex(region=region, project_id=project)
+        self._global_anthropic_client = AnthropicVertex(region="global", project_id=project)
         self._catalog = _load_model_catalog()
 
     def _google_client(self, cfg: dict) -> "genai.Client":
@@ -301,14 +302,18 @@ class LLMClient:
             )
         elif publisher == "anthropic":
             msgs, system = _openai_to_anthropic(openai_messages)
+            anthropic_model = cfg.get("vertex_model", model_id)
+            if anthropic_model.startswith("publishers/anthropic/models/"):
+                anthropic_model = anthropic_model.replace("publishers/anthropic/models/", "")
             kwargs = {
-                "model": model_id,
+                "model": anthropic_model,
                 "messages": msgs,
                 "max_tokens": max_tokens,
             }
             if system:
                 kwargs["system"] = [{"type": "text", "text": system}]
-            return self._anthropic_client.messages.create(**kwargs)
+            anthropic_client = self._global_anthropic_client if cfg.get("location") == "global" else self._anthropic_client
+            return anthropic_client.messages.create(**kwargs)
         elif publisher == "vertex_endpoint":
             return self._call_http(
                 endpoint_url=cfg["endpoint_url"],
@@ -327,10 +332,11 @@ class LLMClient:
                 auth_token_env=cfg.get("auth_token_env"),
             )
         else:
-            # Meta Llama, Mistral, AI21, and other Vertex MaaS models:
+            # xAI Grok, Meta Llama, Mistral, AI21, and other Vertex MaaS models:
             # Vertex MaaS accepts OpenAI-compatible format via the GenAI SDK.
             vertex_model = cfg["vertex_model"]
-            return self._client.models.generate_content(
+            client = self._global_client if cfg.get("location") == "global" else self._client
+            return client.models.generate_content(
                 model=vertex_model,
                 contents=openai_messages,
                 config=GenerateContentConfig(max_output_tokens=max_tokens),
@@ -369,7 +375,8 @@ class LLMClient:
             }
             if system:
                 kwargs["system"] = [{"type": "text", "text": system}]
-            return self._anthropic_client.messages.stream(**kwargs)
+            anthropic_client = self._global_anthropic_client if cfg.get("location") == "global" else self._anthropic_client
+            return anthropic_client.messages.stream(**kwargs)
         elif publisher in ("vertex_endpoint", "openai_compatible"):
             # Yield the full response as a single chunk for custom endpoints.
             response = self.call(model_id, openai_messages, max_tokens)
@@ -380,9 +387,10 @@ class LLMClient:
 
             return iter([_SingleChunk()])
         else:
-            # Meta Llama, Mistral, AI21 MaaS
+            # xAI Grok, Meta Llama, Mistral, AI21 MaaS
             vertex_model = cfg["vertex_model"]
-            return self._client.models.generate_content_stream(
+            client = self._global_client if cfg.get("location") == "global" else self._client
+            return client.models.generate_content_stream(
                 model=vertex_model,
                 contents=openai_messages,
                 config=GenerateContentConfig(max_output_tokens=max_tokens),
@@ -391,9 +399,11 @@ class LLMClient:
     def get_response_text(self, response) -> str:
         if response is None:
             return ""
-        if hasattr(response, 'text'):
+        if hasattr(response, 'text') and response.text is not None:
             return response.text
-        return response.content[0].text
+        if hasattr(response, 'content') and response.content:
+            return getattr(response.content[0], 'text', '') or ""
+        return ""
 
     def get_response_usage(self, response) -> dict:
         if response is None:
@@ -414,13 +424,20 @@ class LLMClient:
     # ── Response formatters ──────────────────────────────────────────────────
 
     def to_openai_format(self, response, model_id: str,
-                          override_text: str = None) -> bytes:
+                          override_text: str = None, telemetry: dict = None) -> bytes:
         """OpenAI ChatCompletion response — for POST /v1/chat/completions callers."""
         text = override_text if override_text is not None else self.get_response_text(response)
         usage = self.get_response_usage(response)
         prompt_tokens = usage["prompt_tokens"]
         completion_tokens = usage["completion_tokens"]
         total_tokens = usage["total_tokens"]
+
+        # FinOps cost estimation
+        rate_per_1k = 0.000075 if "flash" in model_id.lower() else 0.003
+        cost_est_usd = round((total_tokens / 1000.0) * rate_per_1k, 6)
+
+        telemetry_payload = telemetry.copy() if telemetry else {}
+        telemetry_payload["cost_est_usd"] = cost_est_usd
 
         return json.dumps({
             "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
@@ -439,6 +456,7 @@ class LLMClient:
                 "completion_tokens": completion_tokens,
                 "total_tokens": total_tokens,
             },
+            "telemetry": telemetry_payload,
         }).encode()
 
     def to_openai_chunk(self, chunk, model_id: str) -> bytes:
@@ -450,19 +468,20 @@ class LLMClient:
             if finish_reason == "stop":
                 finish_reason = "stop"
                 
-        return f"data: {json.dumps({
-            'id': f'chatcmpl-{uuid.uuid4().hex[:12]}',
-            'object': 'chat.completion.chunk',
-            'created': int(__import__('time').time()),
-            'model': model_id,
-            'choices': [
+        chunk_data = {
+            "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+            "object": "chat.completion.chunk",
+            "created": int(__import__("time").time()),
+            "model": model_id,
+            "choices": [
                 {
-                    'index': 0,
-                    'delta': {'content': text},
-                    'finish_reason': finish_reason
+                    "index": 0,
+                    "delta": {"content": text},
+                    "finish_reason": finish_reason
                 }
             ]
-        })}\n\n".encode()
+        }
+        return f"data: {json.dumps(chunk_data)}\n\n".encode()
 
     def to_anthropic_format(self, response, model_id: str,
                              override_text: str = None) -> bytes:

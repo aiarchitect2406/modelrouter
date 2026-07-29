@@ -23,7 +23,7 @@ defaults:
   rate_limit_rpm: 20
   rate_limit_tpm: 100000
   allowed_models:
-    - gemini-2.5-flash
+    - gemini-3.6-flash
 
 
 # ── Callers ──────────────────────────────────────────────────────────────────
@@ -46,9 +46,10 @@ callers:
     enabled: true                                                # (optional) default: true
 
     allowed_models:                                              # (optional) default from above
-      - gemini-2.5-pro
-      - gemini-2.5-flash
-      - claude-sonnet-4-6
+      - gemini-3.6-flash
+      - claude-sonnet-5
+      - claude-opus-5
+      - grok-4.20-reasoning
 
     rate_limit_rpm: 200                                          # (optional) default from above
     rate_limit_tpm: 1000000
@@ -65,7 +66,8 @@ callers:
     enabled: true
 
     allowed_models:
-      - gemini-2.5-flash          # agents rarely need the most capable model
+      - gemini-3.6-flash
+      - gemini-3.5-flash-lite
 
     rate_limit_rpm: 50
     rate_limit_tpm: 500000
@@ -82,8 +84,8 @@ callers:
     enabled: true
 
     allowed_models:
-      - gemini-2.5-pro
-      - gemini-2.5-flash
+      - gemini-3.6-flash
+      - claude-sonnet-5
 
     rate_limit_rpm: 100
     rate_limit_tpm: 500000
@@ -100,7 +102,8 @@ callers:
     enabled: true
 
     allowed_models:
-      - gemini-2.5-flash           # keep developer access to cheaper models
+      - gemini-3.6-flash
+      - gemini-3.5-flash-lite
 
     rate_limit_rpm: 30
     rate_limit_tpm: 100000
@@ -108,14 +111,3 @@ callers:
     labels:
       env: dev
       team: platform
-
-  # ── Example: disabled caller (blocks immediately, no cache) ──────────────
-  # - identity: old-app@YOUR_PROJECT.iam.gserviceaccount.com
-  #   tenant: legacy
-  #   display_name: "Decommissioned App"
-  #   enabled: false
-  #   allowed_models: []
-  #   rate_limit_rpm: 0
-  #   rate_limit_tpm: 0
-  #   labels:
-  #     env: deprecated

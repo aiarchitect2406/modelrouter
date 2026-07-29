@@ -41,11 +41,12 @@ _jwks_cache: dict = {"keys": None, "expiry": 0}
 
 # Default policy for auto-provisioned identities
 _DEFAULT_POLICY = {
+    "tenant_id": "default",
     "enabled": True,
-    "allowed_models": ["gemini-3-flash-preview"],
-    "fallback_models": [],   # populated per-caller during onboarding
-    "rate_limit_rpm": int(os.environ.get("DEFAULT_RPM", "20")),
-    "rate_limit_tpm": int(os.environ.get("DEFAULT_TPM", "100000")),
+    "allowed_models": ["gemini-3.6-flash"],
+    "fallback_models": ["claude-sonnet-5"],
+    "rate_limit_rpm": int(os.environ.get("DEFAULT_RPM", "1000")),
+    "rate_limit_tpm": int(os.environ.get("DEFAULT_TPM", "1000000")),
     "custom_labels": {},
 }
 
@@ -112,6 +113,40 @@ def verify_iap_jwt(iap_jwt: str) -> Optional[str]:
 
     except Exception as exc:
         logger.warning("IAP JWT verification failed: %s", exc)
+        return None
+
+
+def verify_bearer_token(bearer_token: str) -> Optional[str]:
+    """Verify standard Google OIDC ID token and return caller's email, or None on failure.
+
+    Works for verifying standard Google-signed OpenID Connect ID tokens
+    passed by the Google Agent Gateway / upstream service accounts.
+    """
+    if os.environ.get("SKIP_IAP_VERIFICATION", "false").lower() == "true":
+        logger.warning("SKIP_IAP_VERIFICATION=true — accepting unverified bearer identity")
+        if bearer_token.startswith("eyJ"):
+            try:
+                import jwt
+                decoded = jwt.decode(bearer_token, options={"verify_signature": False})
+                return decoded.get("email") or bearer_token
+            except Exception:
+                pass
+        return bearer_token  # token value is caller email if raw email passed
+    try:
+        from google.oauth2 import id_token
+        from google.auth.transport import requests as google_requests
+
+        audience = os.environ.get("BEARER_AUDIENCE") or os.environ.get("IAP_AUDIENCE")
+        request = google_requests.Request()
+        id_info = id_token.verify_oauth2_token(bearer_token, request, audience=audience)
+        
+        email = id_info.get("email")
+        if not email:
+            logger.warning("Google ID token missing email claim")
+            return None
+        return email
+    except Exception as exc:
+        logger.warning("Google ID token verification failed: %s", exc)
         return None
 
 

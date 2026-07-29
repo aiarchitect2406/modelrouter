@@ -1,21 +1,17 @@
-FROM launcher.gcr.io/google/debian12
-
-RUN apt-get update && apt-get upgrade -y && \
-    apt-get install -y python3 python3-pip git --no-install-recommends --no-install-suggests && \
-    rm -rf /var/lib/apt/lists/*
+FROM python:3.11-slim
 
 WORKDIR /app
 
 # Install dependencies
 COPY requirements.txt .
-RUN pip install -r requirements.txt --break-system-packages --root-user-action=ignore
+RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application source
 COPY . .
 
 EXPOSE 8080
 
-# Environment variables — override at Cloud Run deploy time
+# Environment variables
 ENV VERTEX_PROJECT="" \
     VERTEX_REGION="us-central1" \
     RATE_LIMITER_BACKEND="firestore" \
@@ -25,6 +21,8 @@ ENV VERTEX_PROJECT="" \
     ENABLE_MODEL_ARMOR="false" \
     MODEL_ARMOR_TEMPLATE_ID="" \
     IAP_AUDIENCE="" \
+    ENABLE_SEMANTIC_CACHE="false" \
+    PYTHONUNBUFFERED="1" \
     PORT="8080"
 
-ENTRYPOINT ["python3", "server.py"]
+CMD ["python3", "-u", "server.py"]

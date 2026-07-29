@@ -69,7 +69,11 @@ class SemanticCache:
                     logger.info("Semantic cache miss. Closest match similarity: %f", sim)
                 
         except Exception as e:
-            logger.warning("Semantic cache lookup failed: %s", e)
+            err_msg = str(e)
+            if "vector index" in err_msg.lower() or "400" in err_msg:
+                logger.warning("Semantic cache lookup skipped (Firestore vector index missing or building): %s", err_msg)
+            else:
+                logger.warning("Semantic cache lookup failed: %s", e)
         return None
 
     def store(self, prompt: str, response: str):

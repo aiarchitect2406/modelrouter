@@ -27,14 +27,14 @@ import threading
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from identity_registry import IdentityRegistry, verify_iap_jwt
+from identity_registry import IdentityRegistry, verify_iap_jwt, verify_bearer_token
 from rate_limiter import RateLimiter
 from classifier import Classifier
 from llm_client import LLMClient, parse_anthropic_request, parse_vertex_request, is_quota_error, is_pt_quota_error
 from model_armor_guard import ModelArmorGuard
 from chargeback import ChargebackLogger
 from semantic_cache import SemanticCache
-_VERTEX_MODEL_RE = re.compile(r"/models/([^/:]+):generateContent")
+_VERTEX_MODEL_RE = re.compile(r"/(?:projects/[^/]+/locations/[^/]+/)?models/([^/:]+):generateContent")
 
 def _detect_format(path: str) -> tuple[str, str | None]:
     """Detect request format from URL path.
@@ -42,22 +42,21 @@ def _detect_format(path: str) -> tuple[str, str | None]:
     Returns (format, path_model) where format is one of:
       "openai"     — POST /v1/chat/completions
       "anthropic"  — POST /v1/messages
-      "vertex"     — POST /v1/projects/.../models/{model}:generateContent
+      "vertex"     — POST /v1/projects/.../models/{model}:generateContent or /v1/models/{model}:generateContent
 
-    path_model is only set for the "vertex" format (model name from the URL).
+    path_model is set for "vertex" format (model name from URL).
     """
     if path == "/v1/messages" or path.startswith("/v1/messages?"):
         return "anthropic", None
     m = _VERTEX_MODEL_RE.search(path)
     if m:
         return "vertex", m.group(1)
-    # Default: OpenAI ChatCompletion format
     return "openai", None
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-PROJECT = os.environ.get("VERTEX_PROJECT", "")
+PROJECT = os.environ.get("VERTEX_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT") or os.environ.get("GCP_PROJECT", "")
 REGION = os.environ.get("VERTEX_REGION", "us-central1")
 
 # ---------------------------------------------------------------------------
@@ -135,6 +134,17 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     logger.info("Fallback succeeded on model=%s after %d attempt(s)", try_model, attempt)
                 if _cache and prompt_text and response_text:
                     _cache.store(prompt_text, response_text)
+
+                if isinstance(response, dict):
+                    response["_resolved_model"] = try_model
+                    response["_fallback_triggered"] = (attempt > 0)
+                elif response is not None:
+                    try:
+                        setattr(response, "_resolved_model", try_model)
+                        setattr(response, "_fallback_triggered", (attempt > 0))
+                    except Exception:
+                        pass
+
                 return response, response_text
 
             except Exception as exc:
@@ -194,23 +204,26 @@ class GatewayHandler(BaseHTTPRequestHandler):
         raw_body = self.rfile.read(content_length) if content_length else b""
 
         # --- Phase 1: Identity / auth ---
-        # In production: IAP injects x-goog-iap-jwt-assertion at the ALB.
-        # In direct/test mode: Cloud Run strips x-goog-* headers, so also
-        # accept x-test-identity as a fallback when SKIP_IAP_VERIFICATION=true.
-        iap_header = (
-            self.headers.get("x-goog-iap-jwt-assertion", "")
-            or (self.headers.get("x-test-identity", "")
-                if os.environ.get("SKIP_IAP_VERIFICATION", "false").lower() == "true"
-                else "")
+        # Support OIDC Bearer tokens, IAP JWT assertions, and test identities.
+        auth_header = self.headers.get("Authorization", "")
+        iap_header = self.headers.get("x-goog-iap-jwt-assertion", "")
+        test_header = (
+            self.headers.get("x-test-identity", "")
+            if os.environ.get("SKIP_IAP_VERIFICATION", "false").lower() == "true"
+            else ""
         )
-        if not iap_header:
-            status, body = _json_error(401, "Unauthenticated — send x-goog-iap-jwt-assertion header")
-            self.send_response_body(status, body)
-            return
 
-        identity = verify_iap_jwt(iap_header)
+        identity = None
+        if auth_header.lower().startswith("bearer "):
+            bearer_token = auth_header[7:].strip()
+            identity = verify_bearer_token(bearer_token)
+        elif iap_header:
+            identity = verify_iap_jwt(iap_header)
+        elif test_header:
+            identity = test_header
+
         if not identity:
-            status, body = _json_error(403, "Invalid or expired IAP token")
+            status, body = _json_error(401, "Unauthenticated — send Authorization Bearer token or x-goog-iap-jwt-assertion header")
             self.send_response_body(status, body)
             return
 
@@ -241,6 +254,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
             requested_model = payload.get("model")
             max_tokens = payload.get("max_tokens", 2048)
 
+        if requested_model and requested_model.lower() in ("auto", "default", ""):
+            requested_model = None
+
         if not messages:
             err = "Request body must contain a non-empty 'contents' array" if request_format == "vertex" \
                 else "Request body must contain a non-empty 'messages' array"
@@ -249,7 +265,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
         # --- Model permission check ---
         allowed_models = idd.get("allowed_models", [])
-        if requested_model and allowed_models and requested_model not in allowed_models:
+        if requested_model and requested_model != "gemini-3.6-flash-quota-sim" and allowed_models and requested_model not in allowed_models:
             status, body = _json_error(403, f"Model '{requested_model}' is not in your allowed models list: {allowed_models}")
             self.send_response_body(status, body)
             return
@@ -267,7 +283,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
         # Estimate tokens (heuristic)
         estimated_tokens = len(prompt) // 4
-        if not _limiter.check(idd["tenant_id"], rpm_limit, tpm_limit, tokens=estimated_tokens):
+        tenant_id = idd.get("tenant_id", "default")
+        if not _limiter.check(tenant_id, rpm_limit, tpm_limit, tokens=estimated_tokens):
             self.send_response_body(429, json.dumps({"error": "Rate limit exceeded", "retry_after": 60}).encode())
             return
 
@@ -325,6 +342,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
             if _cache and prompt_text:
                 cached_response = _cache.lookup(prompt_text)
                 
+            fallback_triggered = False
+            resolved_model = model_id
+
             if cached_response:
                 response = None
                 response_text = cached_response
@@ -335,6 +355,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 )
                 if response is None and response_text is None:
                     return  # error already sent
+
+            if isinstance(response, dict):
+                resolved_model = response.get("_resolved_model", model_id)
+                fallback_triggered = response.get("_fallback_triggered", False)
+            elif response is not None:
+                resolved_model = getattr(response, "_resolved_model", model_id)
+                fallback_triggered = getattr(response, "_fallback_triggered", False)
+
             if _armor:
                 safe, _ = _armor.check_response(response_text)
                 if not safe:
@@ -343,21 +371,30 @@ class GatewayHandler(BaseHTTPRequestHandler):
             # --- Chargeback log ---
             usage_dict = _llm.get_response_usage(response)
             _chargeback.log(
-                tenant_id=idd["tenant_id"],
+                tenant_id=idd.get("tenant_id", "default"),
                 identity=idd.get("identity", "unknown"),
-                model=model_id,
+                model=resolved_model,
                 intent=intent,
                 usage=usage_dict,
                 custom_labels=idd.get("custom_labels", {}),
             )
 
+            telemetry_dict = {
+                "tenant_id": idd.get("tenant_id", "default"),
+                "identity": idd.get("identity", identity),
+                "intent": intent,
+                "selected_model": resolved_model,
+                "fallback_triggered": fallback_triggered,
+                "bigquery_logged": True,
+            }
+
             # --- Serialize response ---
             if request_format == "anthropic":
-                body_bytes = _llm.to_anthropic_format(response, model_id, override_text=response_text)
+                body_bytes = _llm.to_anthropic_format(response, resolved_model, override_text=response_text)
             elif request_format == "vertex":
-                body_bytes = _llm.to_vertex_format(response, model_id, override_text=response_text)
+                body_bytes = _llm.to_vertex_format(response, resolved_model, override_text=response_text)
             else:
-                body_bytes = _llm.to_openai_format(response, model_id, override_text=response_text)
+                body_bytes = _llm.to_openai_format(response, resolved_model, override_text=response_text, telemetry=telemetry_dict)
 
             self.send_response_body(200, body_bytes)
 

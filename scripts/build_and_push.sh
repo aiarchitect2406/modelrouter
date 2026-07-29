@@ -26,7 +26,7 @@ echo ">>> Building service-extension..."
 docker build \
     --platform linux/amd64 \
     -t "${REGISTRY}/service-extension:latest" \
-    ./service-extension
+    ./gateway
 docker push "${REGISTRY}/service-extension:latest"
 echo "✓ service-extension pushed"
 

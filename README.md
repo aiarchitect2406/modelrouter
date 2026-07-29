@@ -1,14 +1,31 @@
 # Model Router
 
-> A production-ready, Google-native AI gateway for platform teams.
-> One private endpoint. Every model on Vertex AI. Per-customer billing data. Zero credential management.
+> Repurposing and reusing **Google Cloud Application Load Balancer (ALB) + Service Extensions** to solve enterprise model routing, zero-trust governance, and chargeback.
+> One private endpoint. Every model on Gemini Enterprise Agent Platform. Per-customer billing data. Zero custom proxy maintenance.
+
+```mermaid
+flowchart LR
+    classDef caller fill:#f8f9fa,stroke:#5f6368,stroke-width:2px,color:#202124;
+    classDef ingress fill:#e8f0fe,stroke:#4285f4,stroke-width:2px,color:#1a73e8;
+    classDef control fill:#feefc3,stroke:#fbbc04,stroke-width:2px,color:#b06000;
+    classDef models fill:#f3e8fd,stroke:#a142f4,stroke-width:2px,color:#7627bb;
+
+    APP["ISV SaaS Apps / Callers\n(OpenAI / Anthropic / Vertex SDKs)"]:::caller
+    ALB["Google Cloud ALB\n(L7 Load Balancer Ingress)"]:::ingress
+    EXT["Service Extensions\n(Cloud Run Callout)"]:::control
+    MODELS["Gemini Enterprise Agent Platform & Model Garden\n(Google Models · Partner MaaS · Open Weight)"]:::models
+
+    APP --> ALB --> EXT --> MODELS
+```
 
 ---
 
 ## Table of Contents
 
 - [Quick Start](#quick-start--3-steps-to-your-first-llm-call)
+- [Problem Solved Using The Solution](#problem-solved-using-the-solution)
 - [Why Model Router?](#why-model-router)
+- [Architecture & GCP Native Integration](#architecture)
 - [Who this is for](#who-this-is-for)
 - [What you get](#what-you-get)
 - [Deployment model](#deployment-model)
@@ -21,7 +38,6 @@
 - [How model routing works](#how-model-routing-works)
 - [Billing and chargeback](#billing-and-chargeback)
 - [Managing callers](#managing-callers)
-- [Architecture](#architecture)
 - [Deployment topologies](#deployment-topologies)
 - [What Terraform deploys](#what-terraform-deploys)
 - [Optional capabilities](#optional-capabilities)
@@ -44,7 +60,7 @@ python scripts/seed_identities.py create \
   --project YOUR_PROJECT_ID \
   --identity app@your-project.iam.gserviceaccount.com \
   --tenant my-team \
-  --models gemini-3-flash-preview \
+  --models gemini-3.6-flash \
   --rpm 100
 
 # 3. Call from your app — works with any SDK (OpenAI, Anthropic, Vertex AI, or plain HTTP)
@@ -52,7 +68,7 @@ python scripts/seed_identities.py create \
 from openai import OpenAI
 client = OpenAI(base_url="https://GATEWAY_IP/v1", api_key="unused",
                 default_headers={"x-goog-iap-jwt-assertion": iap_token})
-client.chat.completions.create(model="gemini-3-flash-preview",
+client.chat.completions.create(model="gemini-3.6-flash",
                                messages=[{"role":"user","content":"Hello"}])
 ```
 
@@ -60,15 +76,29 @@ client.chat.completions.create(model="gemini-3-flash-preview",
 
 ---
 
+## Problem Solved Using The Solution
+
+When SaaS providers (ISVs) integrate Agentic or Generative AI into their applications, they act as a gateway for their enterprise customers (tenants). Model Router delivers a simple, scalable, click-to-deploy solution leveraging existing **Google Cloud ALB + Service Extensions** directly inside the ISV's Google Cloud VPC—providing real-time traffic routing, token tracking, and local failover across Google models, partner Model-as-a-Service (MaaS), open-weight models, and custom endpoints with virtually zero added latency.
+
+| Core ISV Problem | How Cloud ALB Gateway Solves It |
+|---|---|
+| **1. Tenant Chargebacks & Metering** | Injects tenant headers and counts tokens locally at the data plane with zero latency overhead. |
+| **2. Multi-Region Resilience** | Automatically splits, rate-limits, and fails over traffic across multiple regions natively inside their VPC. |
+| **3. Zero-Trust Data Governance** | Deploys completely inside the ISV’s secure Google Cloud boundary—data never leaves their VPC. |
+| **4. Vendor Lock-In & Margin Control** | Serves as a single, unified endpoint that routes to any model backend based on cost and performance rules. |
+| **5. Migrations from OpenAI & Anthropic models** | Provides a transient layer to easily point at Gemini Enterprise Agent Platform models for AI apps developed with OpenAI or Anthropic SDKs without application refactoring. |
+
+---
+
 ## Why Model Router?
 
-Managed gateways like OpenRouter and Vercel AI Gateway are great for individual developers. Model Router is built for ISVs and platform teams that need **private deployment, per-customer isolation, and compliance-grade audit trails**.
+Model Router is **not a proprietary custom proxy**. It is an architectural design pattern that **repurposes Google Cloud's enterprise infrastructure**:
 
-**On scalability:** The gateway runs behind Google Cloud's Internal Application Load Balancer, which auto-scales to millions of requests, carries a 99.99% availability SLA, and includes built-in DDoS protection — without any gateway-level scaling configuration. Cloud Run scales the request-processing layer to zero when idle and up automatically under load.
+1. **Google Cloud Application Load Balancer (ALB)**: Native GCP L7 ingress handling global/regional traffic, SSL termination, DDoS protection, and 99.99% availability SLA out of the box.
+2. **Identity-Aware Proxy (IAP)**: Edge authentication that federates with Okta, Microsoft Entra ID, and Google Workspace. Unauthenticated requests are rejected at the network boundary before reaching compute.
+3. **Service Extensions / Cloud Run Callout**: Intercepts requests directly at the ALB layer to execute model selection, rate limiting, semantic caching, fallback chain walking, Model Armor safety checks, and BigQuery chargeback logging.
 
-**On security:** Google Identity-Aware Proxy enforces authentication at the network edge — unauthenticated requests are rejected before they reach the gateway at all. IAP federates with Okta, Microsoft Entra ID, and Google Workspace out of the box. No API keys to rotate, no credentials in application code, no shared secrets across callers.
-
-**On SDK compatibility:** Callers never need to change their existing code. OpenAI SDK apps, Anthropic SDK apps, Vertex AI SDK apps, and raw HTTP clients all point at the same gateway URL. The gateway detects the wire format from the request path and returns a response in the same format — completely transparent to the caller.
+Managed gateways like OpenRouter and Vercel AI Gateway run as third-party SaaS. Model Router keeps **100% of your data, traffic, and credentials inside your GCP project and VPC**.
 
 | | Model Router | LiteLLM Proxy | OpenRouter | Vercel AI Gateway |
 |---|---|---|---|---|
@@ -77,7 +107,7 @@ Managed gateways like OpenRouter and Vercel AI Gateway are great for individual 
 | Scalability & reliability | **Google Cloud ALB — auto-scales, 99.99% SLA, DDoS protection included** | App-level, manual scale | Managed (shared) | Managed (shared) |
 | SDK compatibility | **OpenAI, Anthropic, Vertex AI SDKs — zero code changes, format auto-detected** | OpenAI-compatible | OpenAI-compatible | OpenAI-compatible |
 | Per-caller policies | Allowed models, RPM, TPM, enable/disable per identity | Per-key budgets | Account-level limits | None |
-| Model coverage | All Vertex AI models + Hugging Face 200+ via GKE + custom/fine-tuned endpoints | 100+ providers | 300+ models | 100+ models |
+| Model coverage | **Gemini Enterprise Agent Platform + Model Garden + open-weight GKE + custom endpoints** | 100+ providers | 300+ models | 100+ models |
 | Chargeback billing | BigQuery export with ISV-defined custom labels per caller | Tag-based cost tracking | Credit ledger | Unified billing |
 | Data stays in your GCP | Yes — VPC-native, no data leaves your project | Yes (self-hosted) | No | No |
 | Content safety | Google Model Armor (RAI, PII, prompt injection, jailbreak) | Guardrails plugin | Built-in guardrails | None |
@@ -85,6 +115,7 @@ Managed gateways like OpenRouter and Vercel AI Gateway are great for individual 
 | Streaming | Yes | Yes | Yes | Yes |
 | Semantic caching | **Yes — Firestore Vector Search, no Redis needed, configurable similarity threshold** | External cache required | No | No |
 | PT / quota-aware fallback | **Yes — per-caller ordered chains; PT 429 skipped immediately, shared quota retried** | Router with fallbacks | Provider fallback only | Provider failover only |
+
 
 ---
 
@@ -203,63 +234,21 @@ The same pattern works for the **Anthropic SDK** (`POST /v1/messages`) and the *
 
 All models are accessed through **Vertex AI** — one GCP billing account, no separate provider agreements needed. Partner models (Claude, Llama, Mistral, etc.) must be enabled in Vertex AI Model Garden for your GCP project before use.
 
-### Google Gemini 3.x (latest preview — requires `VERTEX_REGION=global`)
+### Approved Vertex AI Model Garden Catalog (Global Endpoints)
 
-> Gemini 3.x preview models are only available in the **global** endpoint. Set `VERTEX_REGION=global` in your Cloud Run deployment.
+> Model Router strictly routes global endpoint traffic to the following verified models from Vertex AI Model Garden (`VERTEX_REGION=global`):
 
-| Gateway model ID | Best for |
-|---|---|
-| `gemini-3.1-pro-preview` | Most capable; complex reasoning, code, agentic workflows |
-| `gemini-3-flash-preview` | Multimodal, agentic, vibe-coding; best price-performance |
-| `gemini-3.1-flash-lite-preview` | Fastest, most cost-efficient; classification and routing (used internally) |
-
-### Google Gemini 2.5 (stable GA)
-
-| Gateway model ID | Best for |
-|---|---|
-| `gemini-2.5-pro` | Complex reasoning, code generation, multimodal |
-| `gemini-2.5-flash` | High-throughput, cost-efficient workloads |
-| `gemini-2.5-flash-lite` | Simple tasks, high volume, intent classification |
-
-### Anthropic Claude (via Vertex Model Garden MaaS)
-
-| Gateway model ID | Best for |
-|---|---|
-| `claude-opus-4-6` | Most capable; complex multi-step tasks, computer use |
-| `claude-sonnet-4-6` | Balanced intelligence; enterprise workflows and coding |
-| `claude-sonnet-4-5` | Real-world agents, coding, computer use, office files |
-| `claude-opus-4-5` | Extended reasoning, long-running agentic tasks |
-| `claude-haiku-4-5` | High-speed near-frontier; classification, extraction, Q&A |
-
-> Claude models support a **global endpoint** (higher availability, may have higher latency). Set `VERTEX_REGION=global` in your deployment to use it.
-
-### Meta Llama (via Vertex MaaS)
-
-| Gateway model ID | Best for |
-|---|---|
-| `llama-4-maverick` | Large multimodal; strong open-model performance |
-| `llama-4-scout` | Long context, cost-effective open model |
-| `llama-3.3-70b` | General purpose, broad task coverage |
-
-### Mistral (via Vertex MaaS)
-
-| Gateway model ID | Best for |
-|---|---|
-| `mistral-medium-3` | Frontier multilingual model; code and long documents |
-| `mistral-small-3-1` | Fast inference, lower cost, multimodal |
-| `mistral-ocr` | Document understanding; PDFs, tables, equations, scanned docs |
-| `codestral-2` | Code generation and fill-in-the-middle (FIM) |
-
-### AI21 Jamba (via Vertex MaaS, Preview)
-
-| Gateway model ID | Best for |
-|---|---|
-| `jamba-1.5-large` | High-quality responses, high throughput |
-| `jamba-1.5-mini` | Balanced quality, throughput, and cost |
+| Gateway model ID | Publisher | Best for |
+|---|---|---|
+| `gemini-3.6-flash` | Google | Frontier multimodal, agentic reasoning, fast creative & general Q&A |
+| `gemini-3.5-flash-lite` | Google | Ultra-fast, cost-efficient; internal intent classification & routing |
+| `claude-opus-5` | Anthropic | Frontier reasoning, complex multi-step tasks, agentic workflows |
+| `claude-sonnet-5` | Anthropic | Enterprise agentic coding, tools, software engineering |
+| `grok-4.20-reasoning` | xAI | Deep mathematical reasoning, complex data analysis & research |
 
 ### Adding new models
 
-Every model in Vertex AI Model Garden can be added to the gateway by editing `gateway/classifier_config.yaml` — no container rebuild required when you use the GCS override (`CLASSIFIER_CONFIG_GCS_URI`). See [Custom Models](#custom-models-and-fine-tuned-endpoints) below for models that require a dedicated endpoint.
+Every model in Vertex AI Model Garden can be added to the gateway by editing `gateway/classifier_config.yaml` — no container rebuild required when you use the GCS override (`CLASSIFIER_CONFIG_GCS_URI`).
 
 ---
 
@@ -276,34 +265,31 @@ Primary model (PT tier)
     ↓ 429: PT quota exhausted (immediate)
 Fallback 1 (pay-as-you-go, same capability tier)
     ↓ 429: shared quota temporarily full
-Fallback 2 (smaller, cheaper model)
-    ↓ success → response returned to caller
-```
+For more languages (Go, Java, cURL, LangChain), see [user-guide.md](user-guide.md).
 
-**Two error types are handled differently:**
-- **PT quota exhausted** — `"Exceeded the Provisioned Throughput"` → skip immediately, PT capacity is gone, retry is pointless
-- **Shared quota (pay-as-you-go) 429** — capacity fluctuates, try next model in chain
-- **Non-quota errors** (auth, bad request, model error) → fail fast, no fallback
+---
 
-### Configuring per-caller fallback chains
+## Key features
 
-Set `fallback_models` at onboarding — an ordered list of models to try when the primary is quota-throttled:
+### Fallback chains (never fail on a 429)
+
+When a caller's primary model hits a `429 Too Many Requests` rate limit, the gateway transparently retries down their ordered fallback list before returning an error:
 
 ```bash
 # Enterprise caller: PT-tier primary, pay-as-you-go fallbacks
 python scripts/seed_identities.py create \
   --identity enterprise-app@project.iam.gserviceaccount.com \
   --tenant acme-corp \
-  --models gemini-3.1-pro-preview \
-  --fallback-models "gemini-3-flash-preview,gemini-2.5-flash" \
+  --models claude-sonnet-5 \
+  --fallback-models "gemini-3.6-flash,grok-4.20-reasoning" \
   --labels '{"tier":"enterprise","cost_center":"CC-001"}'
 
 # Standard caller: flash primary, lite fallback
 python scripts/seed_identities.py create \
   --identity standard-app@project.iam.gserviceaccount.com \
   --tenant acme-corp \
-  --models gemini-3-flash-preview \
-  --fallback-models "gemini-2.5-flash,gemini-2.5-flash-lite" \
+  --models gemini-3.6-flash \
+  --fallback-models "gemini-3.5-flash-lite" \
   --labels '{"tier":"standard","cost_center":"CC-002"}'
 ```
 
@@ -311,18 +297,18 @@ Update an existing caller's fallback chain any time:
 ```bash
 python scripts/seed_identities.py update \
   --identity enterprise-app@project.iam.gserviceaccount.com \
-  --fallback-models "gemini-3.1-pro-preview,gemini-3-flash-preview,gemini-2.5-flash"
+  --fallback-models "claude-sonnet-5,gemini-3.6-flash,grok-4.20-reasoning"
 ```
 
 ### Provisioned Throughput tier routing
 
-ISVs buy PT for specific models (e.g. 50 GSUs for `gemini-3.1-pro-preview`). Allocate that capacity to callers by tier:
+ISVs buy PT for specific models (e.g. 50 GSUs for `claude-sonnet-5`). Allocate that capacity to callers by tier:
 
 | Caller tier | `allowed_models` (primary) | `fallback_models` |
 |---|---|---|
-| Enterprise | `gemini-3.1-pro-preview` (PT) | `gemini-3-flash-preview`, `gemini-2.5-pro` |
-| Standard | `gemini-3-flash-preview` | `gemini-2.5-flash`, `gemini-2.5-flash-lite` |
-| Dev/test | `gemini-2.5-flash-lite` | *(none)* |
+| Enterprise | `claude-sonnet-5` (PT) | `gemini-3.6-flash`, `grok-4.20-reasoning` |
+| Standard | `gemini-3.6-flash` | `gemini-3.5-flash-lite` |
+| Dev/test | `gemini-3.5-flash-lite` | *(none)* |
 
 Enterprise callers get PT capacity first. When PT is exhausted, they automatically fall to pay-as-you-go at the same capability tier — no interruption. Standard callers never touch PT. Each tier's usage is tracked separately via `custom_labels` in BigQuery.
 
@@ -412,14 +398,14 @@ Callers use the same OpenAI SDK API — they never know whether the model runs o
 
 ## How model routing works
 
-When a caller omits the `model` field, the gateway classifies the prompt using **Gemini 3.1 Flash-Lite** (global endpoint) and routes to the best available model from the caller's allowed list:
+When a caller omits the `model` field, the gateway classifies the prompt using **Gemini 3.5 Flash-Lite** (global endpoint) and routes to the best available model from the caller's allowed list:
 
 | Intent | Example prompts | Default model |
 |---|---|---|
-| `CODE` | "Write a function to...", "Debug this error..." | `gemini-3.1-pro-preview` |
-| `ANALYSIS` | "Analyze this data...", "Compare these options..." | `gemini-3.1-pro-preview` |
-| `CREATIVE` | "Write a blog post...", "Brainstorm names for..." | `gemini-3-flash-preview` |
-| `GENERAL` | "Summarize this...", "Translate to French..." | `gemini-3-flash-preview` |
+| `CODE` | "Write a function to...", "Debug this error..." | `claude-sonnet-5` |
+| `ANALYSIS` | "Analyze this data...", "Compare these options..." | `grok-4.20-reasoning` |
+| `CREATIVE` | "Write a blog post...", "Brainstorm names for..." | `gemini-3.6-flash` |
+| `GENERAL` | "Summarize this...", "Translate to French..." | `gemini-3.6-flash` |
 
 If the intent's preferred model is not in the caller's `allowed_models`, the gateway falls back to the first model in their allowed list. If the LLM call itself fails, the gateway automatically retries with the next model in the caller's list before returning an error.
 
@@ -544,47 +530,58 @@ python scripts/query_usage.py sql \
 
 ## Architecture
 
+Model Router **repurposes native Google Cloud infrastructure primitives** into a unified model routing control plane:
+
+- **Google Cloud ALB (L7 Ingress)**: Manages TLS termination, network isolation, high availability, and forwarding rules.
+- **Identity-Aware Proxy (IAP)**: Edge identity verification (OIDC/OAuth tokens) before requests enter compute.
+- **Service Extension / Cloud Run Callout**: Programmable control plane interceptor attached to the ALB target backend. Executes intent classification, quota fallback chains, semantic caching, Model Armor safety, and BigQuery usage logging.
+
 ```mermaid
 flowchart TD
-    subgraph callers["Callers"]
-        A1["Internal App\n(service account)"]
-        A2["Agentic Workflow\n(service account)"]
-        A3["Customer App\n(service account / federated ID)"]
+    classDef caller fill:#f8f9fa,stroke:#5f6368,stroke-width:2px,color:#202124;
+    classDef ingress fill:#e8f0fe,stroke:#4285f4,stroke-width:2px,color:#1a73e8;
+    classDef auth fill:#fce8e6,stroke:#ea4335,stroke-width:2px,color:#c5221f;
+    classDef control fill:#feefc3,stroke:#fbbc04,stroke-width:2px,color:#b06000;
+    classDef storage fill:#e6f4ea,stroke:#34a853,stroke-width:2px,color:#137333;
+    classDef models fill:#f3e8fd,stroke:#a142f4,stroke-width:2px,color:#7627bb;
+
+    subgraph callers["Callers & AI Applications"]
+        A1["Internal AI App\n(Google Service Account)"]:::caller
+        A2["Agentic Workflow / ADK Agent\n(OIDC Bearer Token)"]:::caller
+        A3["SaaS Customer App\n(Okta / Entra ID Federated Identity)"]:::caller
     end
 
-    subgraph gateway["Model Router · Your GCP VPC"]
-        direction TB
-        ALB["Internal Application Load Balancer\nOpenAI · Anthropic · Vertex AI wire formats"]
-        IAP["Identity-Aware Proxy\nOkta · Microsoft Entra · Google Workspace"]
-        EXT["Service Extension · Cloud Run\nAuth · Rate Limit · Route · Call · Log"]
-        FS[("Firestore\nIdentity Registry & Rate Counters")]
-        MA["Model Armor · optional\nContent Safety"]
-        LOG["Cloud Logging → BigQuery\nChargeback Events"]
+    subgraph gcp_ingress["Google Cloud Native Ingress Layer"]
+        ALB["Google Cloud ALB\nL7 Load Balancer · Single Endpoint\n(OpenAI / Anthropic / Vertex wire formats)"]:::ingress
+        IAP["Identity-Aware Proxy (IAP)\nEdge Authentication · Zero Trust\n(Rejects unauthenticated traffic at edge)"]:::auth
     end
 
-    subgraph vertex["Vertex AI · Model Garden"]
-        M1["Gemini 3.x / 2.5 Pro / Flash"]
-        M2["Claude Sonnet · Opus · Haiku"]
-        M3["Llama 4 / 3.3"]
-        M4["Mistral · Codestral · Jamba"]
+    subgraph control_plane["Model Router Control Plane · Cloud Run Service Extension"]
+        EXT["Service Extension Callout\n(Auth Lookup · Intent Classifier · Fallback · Log)"]:::control
+        FS[("Firestore\nIdentity Policies & Rate Counters")]:::storage
+        SC[("Semantic Cache\nFirestore Vector Search")]:::storage
+        MA["Model Armor\nContent Safety Shield"]:::control
+        LOG["Cloud Logging → BigQuery\nAutomated Chargeback Dataset"]:::storage
     end
 
-    subgraph custom["Custom Models"]
-        C1["Vertex AI Prediction Endpoint\nFine-tuned / Model Garden deployments"]
-        C2["GKE-Hosted Models\nvLLM · TGI · SGLang"]
+    subgraph model_runtimes["Model Runtimes & Model Garden"]
+        M1["Vertex AI Model Garden\nGemini 3.x / 2.5 · Claude · Llama · Mistral"]:::models
+        C1["Vertex AI Prediction Endpoints\nFine-tuned & Model Garden Deployments"]:::models
+        C2["GKE-Hosted Model Clusters\nvLLM · TGI · SGLang"]:::models
     end
 
-    A1 -->|"IAP token + request"| ALB
+    A1 -->|"HTTPS Request + Identity"| ALB
     A2 --> ALB
     A3 --> ALB
     ALB --> IAP
     IAP -->|"Unauthenticated → 401"| callers
-    IAP -->|"Verified identity"| EXT
+    IAP -->|"Verified Identity Header"| EXT
     EXT <--> FS
+    EXT <--> SC
     EXT -->|"optional"| MA
-    EXT --> M1 & M2 & M3 & M4
-    EXT -->|"Google auth"| C1
-    EXT -->|"VPC internal"| C2
+    EXT -->|"Native Vertex AI API"| M1
+    EXT -->|"Google Auth"| C1
+    EXT -->|"VPC Internal gRPC/HTTP"| C2
     EXT --> LOG
 ```
 
@@ -592,24 +589,34 @@ flowchart TD
 
 ```mermaid
 sequenceDiagram
-    participant App as Caller App
-    participant ALB as Load Balancer + IAP
-    participant GW as Service Extension
-    participant FS as Firestore
-    participant LLM as Vertex AI / Custom Endpoint
+    participant App as Caller App / ADK Agent
+    participant ALB as Google Cloud ALB + IAP
+    participant GW as Service Extension (Cloud Run)
+    participant FS as Firestore / Cache
+    participant LLM as Vertex AI / Model Garden
 
-    App->>ALB: POST /v1/chat/completions + IAP token
-    ALB->>ALB: IAP verifies identity — rejects if unauthenticated
-    ALB->>GW: Forward request with verified identity
-    GW->>FS: Look up caller policy (60s cache)
-    FS-->>GW: Allowed models, rate limits, billing labels
-    GW->>GW: Check rate limit (RPM + TPM)
-    GW->>GW: Semantic cache lookup
-    GW->>GW: Classify intent → select model
-    GW->>LLM: Call model (or fallback if primary fails)
-    LLM-->>GW: Response + token counts
-    GW->>GW: Log chargeback event
-    GW-->>App: Response in caller's original format
+    App->>ALB: POST /v1/chat/completions (with IAP/Bearer Token)
+    ALB->>ALB: IAP verifies caller identity at the network edge
+    ALB->>GW: Forward verified request & assertion headers
+    GW->>FS: Fetch identity policy (cached in memory 60s)
+    FS-->>GW: Allowed models, rate limits, custom chargeback labels
+    GW->>GW: Evaluate RPM / TPM rate limits
+    GW->>FS: Vector search semantic cache lookup (~25ms)
+    alt Cache Hit
+        FS-->>GW: Cached response text
+        GW-->>App: Return cached response immediately
+    else Cache Miss
+        GW->>GW: Classify prompt intent → select optimal model
+        GW->>LLM: Invoke primary model (e.g. PT tier)
+        alt Quota Exceeded (429)
+            LLM-->>GW: 429 RESOURCE_EXHAUSTED
+            GW->>LLM: Walk fallback chain → invoke fallback model
+        end
+        LLM-->>GW: Return response + token counts
+        GW->>FS: Store embedding + response in semantic cache
+        GW->>GW: Log structured chargeback event to BigQuery
+        GW-->>App: Return response in caller's native wire format
+    end
 ```
 
 ---
@@ -640,22 +647,28 @@ For centralized internal deployments — one gateway for all engineering teams �
 
 ```mermaid
 flowchart TD
+    classDef caller fill:#f8f9fa,stroke:#5f6368,stroke-width:2px,color:#202124;
+    classDef auth fill:#fce8e6,stroke:#ea4335,stroke-width:2px,color:#c5221f;
+    classDef control fill:#feefc3,stroke:#fbbc04,stroke-width:2px,color:#b06000;
+    classDef storage fill:#e6f4ea,stroke:#34a853,stroke-width:2px,color:#137333;
+    classDef models fill:#f3e8fd,stroke:#a142f4,stroke-width:2px,color:#7627bb;
+
     subgraph vpc["Your GCP VPC"]
         subgraph lb["Internal Application Load Balancer — no public IP"]
-            IAP["Identity-Aware Proxy · optional\nGoogle Workspace · Okta · Entra ID"]
+            IAP["Identity-Aware Proxy · optional\nGoogle Workspace · Okta · Entra ID"]:::auth
         end
 
         subgraph run["Cloud Run — Serverless VPC Connector"]
-            GW["Model Router\nAuth · Rate Limit · Route · Log"]
-            ADMAPI["Admin API · Cloud Function"]
+            GW["Model Router\nAuth · Rate Limit · Route · Log"]:::control
+            ADMAPI["Admin API · Cloud Function"]:::control
         end
 
-        FS[("Firestore\nIdentity Registry · Rate Counters")]
-        REDIS[("Memorystore Redis\nenable_redis=true")]
+        FS[("Firestore\nIdentity Registry · Rate Counters")]:::storage
+        REDIS[("Memorystore Redis\nenable_redis=true")]:::storage
     end
 
-    CALLERS["Internal apps · service accounts\nEngineering teams · agentic workflows"]
-    VERTEX["Vertex AI Model Garden\nGemini · Claude · Llama · Mistral"]
+    CALLERS["Internal apps · service accounts\nEngineering teams · agentic workflows"]:::caller
+    VERTEX["Vertex AI Model Garden\nGemini · Claude · Llama · Mistral"]:::models
 
     CALLERS -->|"IAP identity token"| IAP
     IAP -.->|"Unauthenticated → 401"| CALLERS
@@ -755,7 +768,7 @@ All numbers are gateway-added latency only — Vertex AI model inference time is
 | Semantic cache embedding (`text-embedding-004`) | ~100–200ms |
 | Semantic cache hit (embedding + Firestore vector search) | ~150–250ms |
 | Semantic cache miss (embedding + Firestore miss) | ~150–250ms (LLM then called) |
-| Intent classification (Gemini 3.1 Flash-Lite, global endpoint) | 200–800ms |
+| Intent classification (Gemini 3.5 Flash-Lite, global endpoint) | 200–800ms |
 | Total gateway overhead — model specified, semantic cache disabled | ~25ms |
 | Total gateway overhead — model specified, semantic cache enabled | ~175ms |
 | Total gateway overhead — auto-routing, semantic cache enabled | ~375–975ms |

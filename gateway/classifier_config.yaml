@@ -4,179 +4,64 @@
 # Override at runtime (no container rebuild): set env var
 #   CLASSIFIER_CONFIG_GCS_URI=gs://your-bucket/your-config.yaml
 #
-# ISVs can:
-#   - Add/remove intents with custom descriptions
-#   - Map each intent to a specific model from the catalog
-#   - Provide few-shot examples to tune classification accuracy
-#   - Restrict the active model set via Firestore identity registry (allowed_models)
-#
-# Publisher types:
-#   google            — Google Gemini via GenAI SDK (Vertex AI)
-#   anthropic         — Anthropic Claude via AnthropicVertex SDK
-#   meta / mistral / ai21 — Partner MaaS via Vertex OpenAI-compatible API
-#   vertex_endpoint   — Custom Vertex AI prediction endpoint (fine-tuned models,
-#                       Model Garden deployments); calls with Google auth
-#   openai_compatible — Any OpenAI-compatible HTTP endpoint (vLLM on GKE,
-#                       self-hosted models, etc.); optional bearer token auth
-#
-# To onboard a custom/fine-tuned model, add an entry below under the relevant
-# section and register it in Firestore with allowed_models including the new key.
-# Verify model IDs against Vertex AI Model Garden before use — IDs are
-# version-pinned and must be enabled in your GCP project.
+# Supported Models (Global Endpoints strictly limited to latest Model Garden models):
+#   - claude-opus-5
+#   - claude-sonnet-5
+#   - gemini-3.6-flash
+#   - gemini-3.5-flash-lite
+#   - grok-4.20-reasoning
 
 model_catalog:
-  # ── Google Gemini 3.x (latest generation, preview) ────────────────────────
-  # Gemini 3.x preview models require the global endpoint.
-  # location: global instructs the gateway to use the global Vertex AI client.
-  # pt_eligible: true marks models that support Provisioned Throughput ordering.
-  # ISVs should assign these as primary for enterprise callers and configure
-  # fallback_models for automatic failover when PT quota is exhausted.
-  gemini-3.1-pro-preview:
+  # ── Google Gemini Models (Vertex AI Global Endpoints) ─────────────────────
+  gemini-3.6-flash:
     publisher: google
-    vertex_model: gemini-3.1-pro-preview
+    vertex_model: gemini-3.6-flash
     location: global
     pt_eligible: true
-    description: "Gemini 3.1 Pro — most capable; complex reasoning, code, agentic workflows"
-  gemini-3-flash-preview:
+    description: "Gemini 3.6 Flash — frontier multimodal, fast agentic reasoning"
+  gemini-3.5-flash-lite:
     publisher: google
-    vertex_model: gemini-3-flash-preview
+    vertex_model: gemini-3.5-flash-lite
     location: global
     pt_eligible: true
-    description: "Gemini 3 Flash — multimodal, agentic, vibe-coding; best price-performance"
-  gemini-3.1-flash-lite-preview:
-    publisher: google
-    vertex_model: gemini-3.1-flash-lite-preview
+    description: "Gemini 3.5 Flash-Lite — ultra-fast, cost-efficient; gateway intent classification"
+
+  # ── Anthropic Claude Models (Vertex AI Model Garden MaaS Global) ───────────
+  claude-opus-5:
+    publisher: anthropic
+    vertex_model: claude-opus-5
     location: global
-    pt_eligible: true
-    description: "Gemini 3.1 Flash-Lite — fastest, most cost-efficient; classification and routing"
-
-  # ── Google Gemini 2.5 (stable GA) ────────────────────────────────────────
-  gemini-2.5-pro:
-    publisher: google
-    vertex_model: gemini-2.5-pro
-    description: "Gemini 2.5 Pro (stable) — complex reasoning, code, multimodal"
-  gemini-2.5-flash:
-    publisher: google
-    vertex_model: gemini-2.5-flash
-    description: "Gemini 2.5 Flash (stable) — high-throughput, cost-efficient"
-  gemini-2.5-flash-lite:
-    publisher: google
-    vertex_model: gemini-2.5-flash-lite
-    description: "Gemini 2.5 Flash-Lite (stable) — ultra-fast, simple tasks"
-
-  # ── Anthropic Claude (via Vertex Model Garden MaaS) ──────────────────────
-  # Enable each model in Vertex AI Model Garden before use.
-  # Global endpoint (higher availability): set VERTEX_REGION=global
-  claude-sonnet-4-6:
+    description: "Claude Opus 5 — Anthropic MaaS on Vertex AI; frontier reasoning"
+  claude-sonnet-5:
     publisher: anthropic
-    vertex_model: publishers/anthropic/models/claude-sonnet-4-6@default
-    description: "Claude Sonnet 4.6 — balanced intelligence for enterprise workflows and coding"
-  claude-opus-4-6:
-    publisher: anthropic
-    vertex_model: claude-opus-4@20250514
-    description: "Claude Opus 4.6 — most intelligent; complex multi-step tasks, computer use"
-  claude-haiku-4-5:
-    publisher: anthropic
-    vertex_model: claude-haiku-4-5@20251001
-    description: "Claude Haiku 4.5 — high-speed, near-frontier; classification, extraction, Q&A"
-  claude-sonnet-4-5:
-    publisher: anthropic
-    vertex_model: claude-sonnet-4-5@20251001
-    description: "Claude Sonnet 4.5 — real-world agents, coding, computer use, office files"
-  claude-opus-4-5:
-    publisher: anthropic
-    vertex_model: claude-opus-4-5@20250514
-    description: "Claude Opus 4.5 — extended reasoning, long-running agentic tasks"
+    vertex_model: claude-sonnet-5
+    location: global
+    description: "Claude Sonnet 5 — Anthropic MaaS on Vertex AI; advanced coding and agentic workflows"
 
-  # ── Meta Llama (via Vertex MaaS) ─────────────────────────────────────────
-  llama-4-maverick:
-    publisher: meta
-    vertex_model: llama-4-maverick-instruct-maas
-    description: "Llama 4 Maverick — large multimodal; strong open-model performance"
-  llama-4-scout:
-    publisher: meta
-    vertex_model: llama-4-scout-instruct-maas
-    description: "Llama 4 Scout — long context, cost-effective open model"
-  llama-3.3-70b:
-    publisher: meta
-    vertex_model: llama-3.3-70b-instruct-maas
-    description: "Llama 3.3 70B — general purpose, broad task coverage"
-
-  # ── Mistral (via Vertex MaaS) ─────────────────────────────────────────────
-  mistral-medium-3:
-    publisher: mistral
-    vertex_model: mistral-medium-2505
-    description: "Mistral Medium 3 — frontier multilingual model; code and long docs"
-  mistral-small-3-1:
-    publisher: mistral
-    vertex_model: mistral-small-2503
-    description: "Mistral Small 3.1 — fast inference, lower cost, multimodal"
-  mistral-ocr:
-    publisher: mistral
-    vertex_model: mistral-ocr-2505
-    description: "Mistral OCR — document understanding; PDFs, tables, equations, scanned docs"
-  codestral-2:
-    publisher: mistral
-    vertex_model: codestral-2025-05-01
-    description: "Codestral 2 — code generation and fill-in-the-middle (FIM)"
-
-  # ── AI21 Jamba (via Vertex MaaS, Preview) ────────────────────────────────
-  jamba-1.5-large:
-    publisher: ai21
-    vertex_model: jamba-1.5-large@001
-    description: "Jamba 1.5 Large — high quality responses, high throughput (preview)"
-  jamba-1.5-mini:
-    publisher: ai21
-    vertex_model: jamba-1.5-mini@001
-    description: "Jamba 1.5 Mini — balanced quality, throughput, and cost (preview)"
-
-  # ── Custom Vertex AI Prediction Endpoints ────────────────────────────────
-  # Use publisher: vertex_endpoint for fine-tuned models or models deployed
-  # from Model Garden to dedicated Vertex AI endpoints.
-  # Authentication uses the gateway's service account (Google auth).
-  #
-  # Example — uncomment and fill in your endpoint details:
-  # my-finetuned-gemini:
-  #   publisher: vertex_endpoint
-  #   endpoint_url: "https://us-central1-aiplatform.googleapis.com/v1/projects/MY_PROJECT/locations/us-central1/endpoints/MY_ENDPOINT_ID/chat/completions"
-  #   model_name: "my-finetuned-gemini"
-  #   description: "My fine-tuned Gemini deployed on Vertex AI"
-
-  # ── GKE-Hosted / Self-Deployed Models (OpenAI-compatible) ─────────────────
-  # Use publisher: openai_compatible for vLLM, TGI, or any server that
-  # implements the OpenAI /v1/chat/completions API.
-  # Reachable via Serverless VPC Access from Cloud Run.
-  # Optional: set auth_token_env to the name of an env var holding a bearer token.
-  #
-  # Example — uncomment and fill in your service details:
-  # llama-3.1-8b-gke:
-  #   publisher: openai_compatible
-  #   endpoint_url: "http://llama-service.ai-models.svc.cluster.local:8000/v1/chat/completions"
-  #   model_name: "meta-llama/Llama-3.1-8B-Instruct"
-  #   description: "Llama 3.1 8B running on GKE with vLLM"
-  #   auth_token_env: ""  # optional: env var name containing bearer token
+  # ── xAI Grok Models (Vertex AI Model Garden MaaS Global) ──────────────────
+  grok-4.20-reasoning:
+    publisher: xai
+    vertex_model: grok-4.20-reasoning
+    location: global
+    description: "Grok 4.20 Reasoning — xAI MaaS on Vertex AI; deep reasoning and math"
 
 # ── Intent definitions ───────────────────────────────────────────────────────
 # Each intent maps a class of user requests to a preferred model.
-# The classifier selects from `allowed_models` in the identity registry;
-# if the intent's preferred model is not in the allowed list, the first
-# allowed model is used as fallback.
 intents:
   CODE:
     description: "Programming, debugging, code generation, scripts, APIs, SQL"
-    model: gemini-3.1-pro-preview
+    model: claude-sonnet-5
   ANALYSIS:
     description: "Data analysis, research, reasoning, math, science, reports"
-    model: gemini-3.1-pro-preview
+    model: grok-4.20-reasoning
   CREATIVE:
     description: "Creative writing, brainstorming, storytelling, marketing copy"
-    model: gemini-3-flash-preview
+    model: gemini-3.6-flash
   GENERAL:
     description: "General Q&A, summarization, translation, simple lookup"
-    model: gemini-3-flash-preview
+    model: gemini-3.6-flash
 
 # ── Few-shot examples ────────────────────────────────────────────────────────
-# Add more examples to improve classification accuracy for your domain.
 few_shot_examples:
   - user: "Write a Python function to find all prime numbers up to N using a sieve"
     intent: CODE
@@ -204,7 +89,6 @@ few_shot_examples:
     intent: GENERAL
 
 # ── System prompt template ────────────────────────────────────────────────────
-# Variables: {intent_list}, {intent_descriptions}, {few_shot_block}
 system_prompt_template: |
   You are a routing classifier for an AI gateway.
   Classify the user message into exactly one intent: {intent_list}.
@@ -218,5 +102,5 @@ system_prompt_template: |
   Return ONLY strict JSON with no explanation: {{"intent": "INTENT_NAME"}}
 
 default_intent: GENERAL
-classification_model: gemini-3.1-flash-lite-preview
+classification_model: gemini-3.5-flash-lite
 classification_timeout_seconds: 3

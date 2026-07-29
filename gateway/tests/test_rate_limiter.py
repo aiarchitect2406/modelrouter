@@ -1,6 +1,9 @@
 """Unit tests for rate_limiter.py — Firestore and Redis backends."""
 
+import sys
 from unittest.mock import MagicMock, patch, call
+sys.modules['redis'] = MagicMock()
+
 import pytest
 
 

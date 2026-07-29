@@ -1,7 +1,7 @@
 """Config-driven Gemini Flash Lite intent classifier.
 
 Loads classifier_config.yaml (or a GCS override) to build a few-shot prompt,
-calls Gemini 2.5 Flash Lite, and returns (intent, model_id) for routing.
+calls Gemini 3.5 Flash-Lite, and returns (intent, model_id) for routing.
 
 ISVs customise intents, few-shot examples, and model mappings in the YAML
 without rebuilding the container. Set CLASSIFIER_CONFIG_GCS_URI to point to
@@ -50,7 +50,7 @@ class Classifier:
         self._catalog = config.get("model_catalog", {})
         self._default_intent = config.get("default_intent", "GENERAL")
         self._classification_model = config.get(
-            "classification_model", "gemini-2.5-flash-lite"
+            "classification_model", "gemini-3.5-flash-lite"
         )
         self._timeout = config.get("classification_timeout_seconds", 3)
 
@@ -62,7 +62,7 @@ class Classifier:
         # Gemini 3.x classification models require the global endpoint.
         # Check the catalog entry for the configured classification model.
         catalog = config.get("model_catalog", {})
-        classification_model = config.get("classification_model", "gemini-2.5-flash-lite")
+        classification_model = config.get("classification_model", "gemini-3.5-flash-lite")
         model_cfg = catalog.get(classification_model, {})
         client_location = model_cfg.get("location", region)
         client = genai.Client(vertexai=True, project=project, location=client_location)

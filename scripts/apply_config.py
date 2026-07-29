@@ -63,7 +63,7 @@ def _build_record(caller: dict, defaults: dict) -> dict:
         "tenant_id":       caller["tenant"],
         "display_name":    caller.get("display_name", ""),
         "enabled":         caller.get("enabled", True),
-        "allowed_models":  caller.get("allowed_models", defaults.get("allowed_models", ["gemini-2.5-flash"])),
+        "allowed_models":  caller.get("allowed_models", defaults.get("allowed_models", ["gemini-3.6-flash"])),
         "rate_limit_rpm":  caller.get("rate_limit_rpm", defaults.get("rate_limit_rpm", 20)),
         "rate_limit_tpm":  caller.get("rate_limit_tpm", defaults.get("rate_limit_tpm", 100000)),
         "custom_labels":   caller.get("labels", {}),
