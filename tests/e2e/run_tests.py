@@ -1,11 +1,11 @@
 """Standalone e2e test runner — executes as a Cloud Run job.
 
-Tests the service extension in direct HTTP mode (GATEWAY_MODE=http), bypassing
-the ALB/ext_proc layer. The service extension handles the full gateway pipeline:
+Drives the gateway over plain HTTP — either the ALB or, with direct_http_mode,
+Cloud Run's own URL. Either way the same container handles the full pipeline:
 identity lookup, rate limiting, model classification, and LLM calls.
 
 Environment variables:
-    GATEWAY_URL         - Service extension URL (Cloud Run or ALB)
+    GATEWAY_URL         - Gateway URL (ALB or Cloud Run)
     TEST_IAP_TOKEN      - Email used as IAP identity (SKIP_IAP_VERIFICATION=true mode)
     GCP_PROJECT         - GCP project ID (for log verification)
     CLOUD_RUN_AUTH      - If "true", fetch an OIDC identity token from GCE metadata server

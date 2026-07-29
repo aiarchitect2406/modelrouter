@@ -52,7 +52,7 @@ class ChargebackLogger:
         Args:
             tenant_id: Tenant/team identifier from the identity registry.
             identity: IAP caller email (user or service account).
-            model: Gateway model ID (e.g. "gemini-2.5-pro").
+            model: Gateway model ID (e.g. "gemini-3.6-flash").
             intent: Classified intent or "EXPLICIT" for direct model requests.
             usage: GenAI SDK usage_metadata with token counts.
             custom_labels: Platform-defined key-value pairs from the identity

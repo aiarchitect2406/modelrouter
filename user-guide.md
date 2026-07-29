@@ -104,7 +104,7 @@ If your callers authenticate via Okta or Microsoft Entra ID rather than Google W
 ```
 
 This builds one Docker image and pushes it to Artifact Registry:
-- `ai-gateway/service-extension:latest` — the gateway (handles ext_proc callouts, `/health`, and direct HTTP in dev mode)
+- `ai-gateway/service-extension:latest` — the gateway (serves the HTTP API and `/health`, behind the ALB or directly in dev mode)
 
 ---
 
@@ -142,6 +142,16 @@ vpc_id     = "projects/YOUR_PROJECT/global/networks/YOUR_VPC"
 subnet_id  = "projects/YOUR_PROJECT/regions/us-central1/subnetworks/YOUR_SUBNET"
 ```
 
+**ALB scheme** — pick based on where your callers run:
+
+```hcl
+alb_scheme = "internal"   # default: private VIP, VPC-only callers, pair with IAP for SSO
+# alb_scheme = "external" # reserved public IP — required for callers with no VPC route to
+#                          # a private VIP, e.g. Vertex AI Agent Engine (public egress, no PSC).
+#                          # Keep skip_iap_verification = false so the gateway enforces the
+#                          # OIDC audience check on every request.
+```
+
 ---
 
 ## Step 6 — Deploy
@@ -156,13 +166,20 @@ terraform apply  # type "yes" to confirm
 Terraform creates all resources in one pass (~5–8 minutes). At the end, it outputs:
 
 ```
-gateway_url           = "https://10.100.0.5"    ← internal ALB IP (what your apps call)
-service_ext_url       = "https://ai-gateway-service-ext-xxx.run.app"
-artifact_registry_url = "us-central1-docker.pkg.dev/your-project/ai-gateway"
-bigquery_table        = "your-project.ai_gateway.usage_events"
+gateway_ip             = "10.100.0.5"                                   ← internal ALB IP
+                        = "34.8.x.x"                                    ← or public IP when alb_scheme=external
+gateway_url             = "http://10.100.0.5"    (what your apps call)
+gateway_audience        = "http://34.8.x.x"       (external only — mint OIDC tokens against this)
+service_ext_url         = "https://ai-gateway-service-ext-xxx.run.app"
+artifact_registry_url   = "us-central1-docker.pkg.dev/your-project/ai-gateway"
+bigquery_table          = "your-project.ai_gateway.usage_events"   (schema reference — stays empty)
+chargeback_view         = "your-project.ai_gateway.usage_events_view"  (query this)
 ```
 
-Note the `gateway_url` — this is what your upstream apps call.
+Note the `gateway_url` — this is what your upstream apps call. Real chargeback
+rows land in the BigQuery **log sink's** table, `ai_gateway.ai_gateway_chargeback`
+(not `usage_events` — see Step 10), because a Cloud Logging → BigQuery sink always
+creates its own table named after the log.
 
 ---
 
@@ -573,21 +590,35 @@ The service reads the new config on the next request — no downtime.
 
 ## Step 10 — View billing and usage
 
-All requests produce a chargeback log entry in Cloud Logging. Terraform exports
-these to BigQuery automatically.
+All requests produce a chargeback log entry in Cloud Logging (`ai-gateway-chargeback`).
+Terraform exports these to BigQuery via a log sink — sinks always create their
+own table named after the log, so real traffic lands in
+`ai_gateway.ai_gateway_chargeback` with the raw Cloud Logging shape
+(`timestamp` + `jsonPayload.*`), not the `usage_events` table (that one is just
+a schema reference and stays empty). The table appears a few minutes after the
+first matching log entry.
+
+> **Before a demo, prime the table.** `custom_labels` are flattened into the log
+> entry, so the first time a caller with a new label key (say `cost_center`) sends
+> traffic, BigQuery has to widen the sink table's schema. Entries that arrive
+> during that widening are dropped — the log entry exists in Cloud Logging but
+> never reaches BigQuery. Send a few requests as each identity well before you
+> need the rows, then re-run the query; once the column exists, everything lands.
+> If a row is in Cloud Logging but missing from BigQuery, check the table schema
+> before suspecting the gateway.
 
 **Query token usage by cost center:**
 
 ```sql
 SELECT
-    cost_center,
-    team,
-    model,
-    SUM(total_tokens)  AS total_tokens,
-    SUM(input_tokens)  AS input_tokens,
-    SUM(output_tokens) AS output_tokens,
-    COUNT(*)           AS request_count
-FROM `YOUR_PROJECT.ai_gateway.usage_events`
+    jsonPayload.cost_center AS cost_center,
+    jsonPayload.team        AS team,
+    jsonPayload.model       AS model,
+    SUM(CAST(jsonPayload.total_tokens  AS INT64)) AS total_tokens,
+    SUM(CAST(jsonPayload.input_tokens  AS INT64)) AS input_tokens,
+    SUM(CAST(jsonPayload.output_tokens AS INT64)) AS output_tokens,
+    COUNT(*) AS request_count
+FROM `YOUR_PROJECT.ai_gateway.ai_gateway_chargeback`
 WHERE DATE(timestamp) BETWEEN '2026-04-01' AND '2026-04-30'
 GROUP BY cost_center, team, model
 ORDER BY total_tokens DESC;
@@ -597,15 +628,30 @@ ORDER BY total_tokens DESC;
 
 ```sql
 SELECT
-    identity,
-    tenant_id,
-    SUM(total_tokens) AS tokens,
-    COUNT(*)          AS requests
-FROM `YOUR_PROJECT.ai_gateway.usage_events`
+    jsonPayload.identity  AS identity,
+    jsonPayload.tenant_id AS tenant_id,
+    SUM(CAST(jsonPayload.total_tokens AS INT64)) AS tokens,
+    COUNT(*) AS requests
+FROM `YOUR_PROJECT.ai_gateway.ai_gateway_chargeback`
 WHERE DATE(timestamp) = CURRENT_DATE()
 GROUP BY identity, tenant_id
 ORDER BY tokens DESC;
 ```
+
+**Or skip the SQL.** Terraform creates `ai_gateway.usage_events_view`, which
+flattens `jsonPayload.*` into flat column names, and `scripts/query_usage.py`
+queries it by default:
+
+```bash
+python3 scripts/query_usage.py summary --project YOUR_PROJECT --by tenant
+python3 scripts/query_usage.py top     --project YOUR_PROJECT --days 30
+python3 scripts/query_usage.py tail    --project YOUR_PROJECT --limit 20
+```
+
+The view is created at `terraform apply` time, but the sink table underneath it
+only exists after the first chargeback entry — until then a query returns
+"table not found" rather than zero rows. Send one request through the gateway
+first.
 
 ---
 
@@ -715,9 +761,9 @@ gcloud firestore documents list \
     --project YOUR_PROJECT_ID
 
 # Provision the caller
-python scripts/seed_identities.py --project YOUR_PROJECT_ID \
+python3 scripts/seed_identities.py create --project YOUR_PROJECT_ID \
     --identity CALLER_EMAIL --tenant TEAM_NAME \
-    --models "gemini-2.5-flash" --rpm 50
+    --models "gemini-3.6-flash" --rpm 50
 ```
 
 ### 403 Model not in allowed list

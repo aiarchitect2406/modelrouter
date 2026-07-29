@@ -1,0 +1,3 @@
+google-adk==1.34.3
+litellm==1.83.14
+google-auth==2.49.1

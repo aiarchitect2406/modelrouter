@@ -38,7 +38,11 @@ import os
 import sys
 
 
-DEFAULT_TABLE = "{project}.ai_gateway.usage_events"
+# The view Terraform creates over the log sink's own table. NOT ai_gateway.usage_events
+# — that one is a schema reference and stays permanently empty, because a BigQuery log
+# sink always writes to a table it names after the log, in the raw jsonPayload shape.
+# The view flattens that back into these column names.
+DEFAULT_TABLE = "{project}.ai_gateway.usage_events_view"
 
 
 def _get_client(project: str):

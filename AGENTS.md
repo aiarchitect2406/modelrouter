@@ -19,7 +19,7 @@ flowchart TD
     APP["Caller App / ADK Agent\n(OpenAI / Anthropic / Vertex Wire Format)"]:::caller
     ALB["Google Cloud ALB (L7 Ingress)"]:::ingress
     IAP["Identity-Aware Proxy (IAP)\nEdge Authentication · Zero Trust"]:::auth
-    EXT["Service Extension Callout (Cloud Run)\nIdentity Lookup · Rate Limiting · Semantic Cache\nIntent Classifier · Quota Fallback · Chargeback"]:::control
+    EXT["Model Router (Cloud Run)\nIdentity Lookup · Rate Limiting · Semantic Cache\nIntent Classifier · Quota Fallback · Chargeback"]:::control
     VERTEX["Vertex AI Model Garden Global Endpoints\nGemini 3.6 Flash · Gemini 3.5 Flash-Lite · Claude Sonnet 5 · Claude Opus 5 · Grok 4.20 Reasoning"]:::models
 
     APP --> ALB
@@ -41,11 +41,11 @@ flowchart TD
 | `gateway/rate_limiter.py` | Enforces RPM and TPM limits using atomic Firestore counters or Memorystore Redis sliding windows. |
 | `gateway/semantic_cache.py` | Caches responses using Vertex AI embeddings (`text-embedding-004`) and Firestore Vector Search cosine similarity. |
 | `gateway/model_armor_guard.py` | Optional integration with Google Cloud Model Armor to sanitize or block prompts/responses. |
-| `gateway/chargeback.py` | Emits structured JSON log records to Cloud Logging, automatically exported to BigQuery dataset `ai_gateway.usage_events`. |
+| `gateway/chargeback.py` | Emits structured JSON log records to Cloud Logging (log name `ai-gateway-chargeback`), exported by a log sink into BigQuery dataset `ai_gateway` (sink-created table `ai_gateway_chargeback`). |
 | `infra/` | Terraform modules for VPC, ALB, Cloud Run, Firestore, BigQuery, Redis, and Model Armor. |
-| `scripts/` | Admin Python scripts (`seed_identities.py`, `apply_config.py`, `query_usage.py`, `build_and_push.sh`). |
-| `demo/` | Interactive Demo App (`index.html`, `app.py`) and ADK Agent script (`agent.py`). |
-| `.gemini/skills/` | Grounded Antigravity skills (`model-router-deploy`, `model-router-manage-identities`, `model-router-troubleshoot`). |
+| `scripts/` | Operations and demo tooling — `seed_identities.py`, `apply_config.py`, `query_usage.py`, `build_and_push.sh`, plus `demo_showcase.py`, `trace.py` and `verify_backend.sh` for driving and inspecting a live gateway. See [scripts/README.md](scripts/README.md). |
+| `cyber_guardian_agent/` | Google ADK Cyber Guardian demo agent — deploys to Vertex AI Agent Engine and calls the gateway through the ALB. |
+| `tests/e2e/` | Standalone end-to-end test runner (`run_tests.py`) against a deployed gateway. |
 
 ---
 
@@ -65,7 +65,8 @@ When working on this repository, agents MUST strictly follow these rules:
      ```bash
      python3 -m pytest
      ```
-   - Ensure all 97+ unit tests pass before completing any task.
+   - Ensure the full suite (135 tests across `gateway/tests/` and
+     `cyber_guardian_agent/tests/`) passes before completing any task.
 
 3. **GCP Native First**:
    - Do not introduce custom external dependencies when GCP native primitives exist (e.g. use Firestore Vector Search instead of Redis Vector, Cloud Logging/BigQuery instead of external analytics).
@@ -96,6 +97,9 @@ python3 scripts/seed_identities.py create --project PROJECT_ID --identity user@d
 # Query chargeback usage
 python3 scripts/query_usage.py summary --project PROJECT_ID
 
-# Run interactive demo server
-python3 demo/app.py
+# Run the ADK Cyber Guardian agent locally against the gateway
+adk run cyber_guardian_agent
+
+# Governance feature showcase against a deployed gateway
+python3 scripts/demo_showcase.py --gateway-url http://GATEWAY_IP
 ```

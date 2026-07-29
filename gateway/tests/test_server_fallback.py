@@ -73,12 +73,12 @@ def _run_call_with_fallback(
 def test_primary_success_no_fallback():
     """Primary model succeeds — no fallback attempted, response returned."""
     mock_response = MagicMock()
-    idd = _make_idd("gemini-3-flash-preview",
-                    fallback_models=["gemini-2.5-flash"],
-                    allowed_models=["gemini-3-flash-preview", "gemini-2.5-flash"])
+    idd = _make_idd("gemini-3.6-flash",
+                    fallback_models=["claude-sonnet-5"],
+                    allowed_models=["gemini-3.6-flash", "claude-sonnet-5"])
 
     result, handler, mock_llm, mock_cache = _run_call_with_fallback(
-        primary_model="gemini-3-flash-preview",
+        primary_model="gemini-3.6-flash",
         messages=[{"role": "user", "content": "Hello"}],
         max_tokens=512,
         idd=idd,
@@ -91,7 +91,7 @@ def test_primary_success_no_fallback():
     assert response_text == "LLM response text"
     # LLM called exactly once
     assert mock_llm.call.call_count == 1
-    assert mock_llm.call.call_args_list[0].args[0] == "gemini-3-flash-preview"
+    assert mock_llm.call.call_args_list[0].args[0] == "gemini-3.6-flash"
     # No error response sent
     handler.send_response_body.assert_not_called()
 
@@ -105,13 +105,13 @@ def test_pt_quota_triggers_immediate_fallback():
 
     mock_response = MagicMock()
     idd = _make_idd(
-        "gemini-3.1-pro-preview",
-        fallback_models=["gemini-3-flash-preview"],
-        allowed_models=["gemini-3.1-pro-preview", "gemini-3-flash-preview"],
+        "claude-opus-5",
+        fallback_models=["gemini-3.6-flash"],
+        allowed_models=["claude-opus-5", "gemini-3.6-flash"],
     )
 
     result, handler, mock_llm, _ = _run_call_with_fallback(
-        primary_model="gemini-3.1-pro-preview",
+        primary_model="claude-opus-5",
         messages=[{"role": "user", "content": "Write code"}],
         max_tokens=1024,
         idd=idd,
@@ -124,7 +124,7 @@ def test_pt_quota_triggers_immediate_fallback():
     # Primary tried first, fallback tried second
     assert mock_llm.call.call_count == 2
     models_called = [c.args[0] for c in mock_llm.call.call_args_list]
-    assert models_called == ["gemini-3.1-pro-preview", "gemini-3-flash-preview"]
+    assert models_called == ["claude-opus-5", "gemini-3.6-flash"]
     handler.send_response_body.assert_not_called()
 
 
@@ -133,13 +133,13 @@ def test_shared_quota_walks_chain():
     quota_exc = Exception("Resource exhausted, please try again later")
     mock_response = MagicMock()
     idd = _make_idd(
-        "gemini-3-flash-preview",
-        fallback_models=["gemini-2.5-flash", "gemini-2.5-flash-lite"],
-        allowed_models=["gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.5-flash-lite"],
+        "gemini-3.6-flash",
+        fallback_models=["claude-sonnet-5", "gemini-3.5-flash-lite"],
+        allowed_models=["gemini-3.6-flash", "claude-sonnet-5", "gemini-3.5-flash-lite"],
     )
 
     result, handler, mock_llm, _ = _run_call_with_fallback(
-        primary_model="gemini-3-flash-preview",
+        primary_model="gemini-3.6-flash",
         messages=[{"role": "user", "content": "Hello"}],
         max_tokens=256,
         idd=idd,
@@ -151,7 +151,7 @@ def test_shared_quota_walks_chain():
     assert response == mock_response
     assert mock_llm.call.call_count == 3
     models_called = [c.args[0] for c in mock_llm.call.call_args_list]
-    assert models_called == ["gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
+    assert models_called == ["gemini-3.6-flash", "claude-sonnet-5", "gemini-3.5-flash-lite"]
     handler.send_response_body.assert_not_called()
 
 
@@ -159,13 +159,13 @@ def test_non_quota_error_fails_fast():
     """Non-quota error (auth, bad request, model error) → 502, no fallback."""
     non_quota_exc = Exception("PERMISSION_DENIED: The caller does not have permission")
     idd = _make_idd(
-        "gemini-3-flash-preview",
-        fallback_models=["gemini-2.5-flash"],
-        allowed_models=["gemini-3-flash-preview", "gemini-2.5-flash"],
+        "gemini-3.6-flash",
+        fallback_models=["claude-sonnet-5"],
+        allowed_models=["gemini-3.6-flash", "claude-sonnet-5"],
     )
 
     result, handler, mock_llm, _ = _run_call_with_fallback(
-        primary_model="gemini-3-flash-preview",
+        primary_model="gemini-3.6-flash",
         messages=[{"role": "user", "content": "Hello"}],
         max_tokens=256,
         idd=idd,
@@ -186,13 +186,13 @@ def test_full_chain_exhausted_returns_429():
     """All models in chain return quota errors → 429 with models_tried list."""
     quota_exc = Exception("429: rate limit exceeded")
     idd = _make_idd(
-        "gemini-3.1-pro-preview",
-        fallback_models=["gemini-3-flash-preview"],
-        allowed_models=["gemini-3.1-pro-preview", "gemini-3-flash-preview"],
+        "claude-opus-5",
+        fallback_models=["gemini-3.6-flash"],
+        allowed_models=["claude-opus-5", "gemini-3.6-flash"],
     )
 
     result, handler, mock_llm, _ = _run_call_with_fallback(
-        primary_model="gemini-3.1-pro-preview",
+        primary_model="claude-opus-5",
         messages=[{"role": "user", "content": "Hello"}],
         max_tokens=512,
         idd=idd,
@@ -206,8 +206,8 @@ def test_full_chain_exhausted_returns_429():
     assert status == 429
     body = json.loads(body_bytes)
     assert "models_tried" in body
-    assert "gemini-3.1-pro-preview" in body["models_tried"]
-    assert "gemini-3-flash-preview" in body["models_tried"]
+    assert "claude-opus-5" in body["models_tried"]
+    assert "gemini-3.6-flash" in body["models_tried"]
     assert body.get("retry_after") == 60
 
 
@@ -246,10 +246,10 @@ def test_fallback_chain_ordering():
 def test_successful_response_stored_in_cache():
     """On LLM success, response is stored in semantic cache."""
     mock_response = MagicMock()
-    idd = _make_idd("gemini-3-flash-preview")
+    idd = _make_idd("gemini-3.6-flash")
 
     _, handler, _, mock_cache = _run_call_with_fallback(
-        primary_model="gemini-3-flash-preview",
+        primary_model="gemini-3.6-flash",
         messages=[{"role": "user", "content": "Summarize this"}],
         max_tokens=256,
         idd=idd,
@@ -265,13 +265,13 @@ def test_fallback_success_also_stored_in_cache():
     quota_exc = Exception("resource exhausted")
     mock_response = MagicMock()
     idd = _make_idd(
-        "gemini-3.1-pro-preview",
-        fallback_models=["gemini-3-flash-preview"],
-        allowed_models=["gemini-3.1-pro-preview", "gemini-3-flash-preview"],
+        "claude-opus-5",
+        fallback_models=["gemini-3.6-flash"],
+        allowed_models=["claude-opus-5", "gemini-3.6-flash"],
     )
 
     _, _, _, mock_cache = _run_call_with_fallback(
-        primary_model="gemini-3.1-pro-preview",
+        primary_model="claude-opus-5",
         messages=[{"role": "user", "content": "Hello"}],
         max_tokens=256,
         idd=idd,
@@ -281,3 +281,50 @@ def test_fallback_success_also_stored_in_cache():
 
     # Cache should be populated after fallback success
     mock_cache.store.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Quota simulation ("-quota-sim" sentinel models)
+# ---------------------------------------------------------------------------
+
+def test_quota_sim_raises_synthetic_429():
+    """Any model ending in -quota-sim raises a synthetic quota error."""
+    import pytest
+    from llm_client import _raise_if_quota_sim, is_quota_error
+
+    with pytest.raises(RuntimeError) as excinfo:
+        _raise_if_quota_sim("gemini-3.6-flash-quota-sim")
+    assert "simulated" in str(excinfo.value)
+    assert is_quota_error(excinfo.value)
+
+    # Real models pass through untouched
+    _raise_if_quota_sim("gemini-3.6-flash")
+    _raise_if_quota_sim("claude-sonnet-5")
+
+
+def test_quota_sim_walks_fallback_chain():
+    """A -quota-sim primary model triggers the fallback chain like a real 429."""
+    sim_exc = RuntimeError(
+        "429 RESOURCE_EXHAUSTED (simulated): quota exhausted for gemini-3.6-flash-quota-sim"
+    )
+    mock_response = MagicMock()
+    idd = _make_idd(
+        "gemini-3.6-flash-quota-sim",
+        fallback_models=["claude-sonnet-5"],
+        allowed_models=["gemini-3.6-flash", "claude-sonnet-5"],
+    )
+
+    result, handler, mock_llm, _ = _run_call_with_fallback(
+        primary_model="gemini-3.6-flash-quota-sim",
+        messages=[{"role": "user", "content": "Analyze this phishing email"}],
+        max_tokens=512,
+        idd=idd,
+        prompt_text="Analyze this phishing email",
+        llm_side_effects=[sim_exc, mock_response],
+    )
+
+    response, _ = result
+    assert response == mock_response
+    models_called = [c.args[0] for c in mock_llm.call.call_args_list]
+    assert models_called == ["gemini-3.6-flash-quota-sim", "claude-sonnet-5"]
+    handler.send_response_body.assert_not_called()

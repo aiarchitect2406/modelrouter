@@ -29,6 +29,34 @@ from anthropic import AnthropicVertex
 
 logger = logging.getLogger(__name__)
 
+# Ceiling on generated tokens when the caller doesn't specify one. Reasoning
+# models (Claude Sonnet/Opus 5) spend part of this budget on thinking tokens
+# before emitting any answer, so a small default truncates the visible reply.
+DEFAULT_MAX_TOKENS = 8192
+
+# Anthropic stop_reason → OpenAI finish_reason.
+_ANTHROPIC_STOP_REASONS = {
+    "end_turn": "stop",
+    "stop_sequence": "stop",
+    "max_tokens": "length",
+    "tool_use": "tool_calls",
+    "refusal": "content_filter",
+}
+
+# Reverse mappings, so a caller using the Anthropic or Vertex wire format sees a
+# truncated response reported in its own vocabulary rather than a clean stop.
+_OPENAI_TO_ANTHROPIC_STOP = {
+    "stop": "end_turn",
+    "length": "max_tokens",
+    "tool_calls": "tool_use",
+    "content_filter": "refusal",
+}
+_OPENAI_TO_VERTEX_FINISH = {
+    "stop": "STOP",
+    "length": "MAX_TOKENS",
+    "content_filter": "SAFETY",
+}
+
 
 # ── Quota / 429 error detection ──────────────────────────────────────────────
 
@@ -47,6 +75,22 @@ def is_quota_error(exc: Exception) -> bool:
         or "rate limit" in msg
         or "too many requests" in msg
     )
+
+
+QUOTA_SIM_SUFFIX = "-quota-sim"
+
+
+def _raise_if_quota_sim(model_id: str) -> None:
+    """Raise a synthetic 429 for demo/test models ending in '-quota-sim'.
+
+    Requesting e.g. "gemini-3.6-flash-quota-sim" deterministically simulates a
+    quota outage on that model so the fallback chain can be demonstrated without
+    exhausting real Vertex AI quota. The request never reaches Vertex AI.
+    """
+    if model_id.endswith(QUOTA_SIM_SUFFIX):
+        raise RuntimeError(
+            f"429 RESOURCE_EXHAUSTED (simulated): quota exhausted for {model_id}"
+        )
 
 
 def is_pt_quota_error(exc: Exception) -> bool:
@@ -109,7 +153,7 @@ def parse_anthropic_request(body: dict) -> tuple[list[dict], str | None, int]:
         })
 
     model = body.get("model")
-    max_tokens = body.get("max_tokens", 2048)
+    max_tokens = body.get("max_tokens", DEFAULT_MAX_TOKENS)
     return openai_messages, model, max_tokens
 
 
@@ -142,11 +186,27 @@ def parse_vertex_request(body: dict, path_model: str | None) -> tuple[list[dict]
         openai_messages.append({"role": openai_role, "content": text})
 
     gen_cfg = body.get("generationConfig", {})
-    max_tokens = gen_cfg.get("maxOutputTokens", 2048)
+    max_tokens = gen_cfg.get("maxOutputTokens", DEFAULT_MAX_TOKENS)
 
-    # Map short model names to catalog IDs (e.g. "gemini-2.5-pro" → already a catalog key)
+    # Map short model names to catalog IDs (e.g. "gemini-3.6-flash" → already a catalog key)
     model = path_model
     return openai_messages, model, max_tokens
+
+
+def _maas_model_path(cfg: dict, publisher: str) -> str:
+    """Full publisher resource path for a Vertex MaaS model.
+
+    The GenAI SDK resolves a bare model name against publishers/google, so
+    "grok-4.20-reasoning" becomes publishers/google/models/grok-4.20-reasoning
+    and 404s. Third-party MaaS models (xAI, Meta, Mistral, AI21) must carry an
+    explicit publisher prefix. Catalog entries stay clean — the prefix is
+    derived from the entry's `publisher` field unless vertex_model already
+    spells out a full path.
+    """
+    vertex_model = cfg["vertex_model"]
+    if "/" in vertex_model:
+        return vertex_model
+    return f"publishers/{publisher}/models/{vertex_model}"
 
 
 # ── Internal format converters (OpenAI → provider format) ────────────────────
@@ -277,11 +337,12 @@ class LLMClient:
         return _OpenAICompatResponse(resp.json())
 
     def call(self, model_id: str, openai_messages: list[dict],
-             max_tokens: int = 2048):
+             max_tokens: int = DEFAULT_MAX_TOKENS):
         """Call the specified model and return the GenAI response object.
 
         Always accepts OpenAI-format messages regardless of the original caller format.
         """
+        _raise_if_quota_sim(model_id)
         cfg = self._catalog.get(model_id)
         if not cfg:
             raise ValueError(f"Unknown model: {model_id!r}. "
@@ -332,23 +393,29 @@ class LLMClient:
                 auth_token_env=cfg.get("auth_token_env"),
             )
         else:
-            # xAI Grok, Meta Llama, Mistral, AI21, and other Vertex MaaS models:
-            # Vertex MaaS accepts OpenAI-compatible format via the GenAI SDK.
-            vertex_model = cfg["vertex_model"]
+            # xAI Grok, Meta Llama, Mistral, AI21, and other Vertex MaaS models.
+            # These are reached through the GenAI SDK, which always speaks the
+            # Gemini contents/parts shape — passing raw OpenAI message dicts here
+            # fails Pydantic validation on _GenerateContentParameters.
+            contents, system = _openai_to_gemini(openai_messages)
             client = self._global_client if cfg.get("location") == "global" else self._client
             return client.models.generate_content(
-                model=vertex_model,
-                contents=openai_messages,
-                config=GenerateContentConfig(max_output_tokens=max_tokens),
+                model=_maas_model_path(cfg, publisher),
+                contents=contents,
+                config=GenerateContentConfig(
+                    system_instruction=system if system else None,
+                    max_output_tokens=max_tokens,
+                ),
             )
 
     def call_stream(self, model_id: str, openai_messages: list[dict],
-                    max_tokens: int = 2048):
+                    max_tokens: int = DEFAULT_MAX_TOKENS):
         """Call the specified model and yield chunks from the GenAI response stream.
 
         For vertex_endpoint and openai_compatible publishers, falls back to a
         non-streaming call and yields the full response as a single chunk.
         """
+        _raise_if_quota_sim(model_id)
         cfg = self._catalog.get(model_id)
         if not cfg:
             raise ValueError(f"Unknown model: {model_id!r}")
@@ -387,13 +454,17 @@ class LLMClient:
 
             return iter([_SingleChunk()])
         else:
-            # xAI Grok, Meta Llama, Mistral, AI21 MaaS
-            vertex_model = cfg["vertex_model"]
+            # xAI Grok, Meta Llama, Mistral, AI21 MaaS — Gemini contents shape,
+            # not raw OpenAI messages (see the matching branch in call()).
+            contents, system = _openai_to_gemini(openai_messages)
             client = self._global_client if cfg.get("location") == "global" else self._client
             return client.models.generate_content_stream(
-                model=vertex_model,
-                contents=openai_messages,
-                config=GenerateContentConfig(max_output_tokens=max_tokens),
+                model=_maas_model_path(cfg, publisher),
+                contents=contents,
+                config=GenerateContentConfig(
+                    system_instruction=system if system else None,
+                    max_output_tokens=max_tokens,
+                ),
             )
 
     def get_response_text(self, response) -> str:
@@ -402,8 +473,35 @@ class LLMClient:
         if hasattr(response, 'text') and response.text is not None:
             return response.text
         if hasattr(response, 'content') and response.content:
-            return getattr(response.content[0], 'text', '') or ""
+            # Anthropic returns a list of content blocks. Reasoning models emit a
+            # `thinking` block first, so content[0] is frequently not the answer —
+            # taking only the first block silently returns "". Concatenate every
+            # text block and drop thinking / redacted_thinking. Blocks with no
+            # `type` are treated as text so simple stubs keep working.
+            return "".join(
+                b.text for b in response.content
+                if getattr(b, 'type', 'text') == 'text' and getattr(b, 'text', None)
+            )
         return ""
+
+    def get_finish_reason(self, response) -> str:
+        """Map a provider stop reason onto an OpenAI `finish_reason`.
+
+        Anthropic reports `stop_reason`; Gemini reports candidates[0].finish_reason.
+        A response truncated at max_tokens must not be reported as a clean "stop" —
+        callers rely on this to tell a complete answer from a cut-off one.
+        """
+        stop_reason = getattr(response, 'stop_reason', None)
+        if stop_reason:
+            return _ANTHROPIC_STOP_REASONS.get(stop_reason, "stop")
+        candidates = getattr(response, 'candidates', None)
+        if candidates:
+            raw = str(getattr(candidates[0], 'finish_reason', '') or "").upper()
+            if "MAX_TOKENS" in raw:
+                return "length"
+            if any(k in raw for k in ("SAFETY", "BLOCKLIST", "RECITATION", "PROHIBITED")):
+                return "content_filter"
+        return "stop"
 
     def get_response_usage(self, response) -> dict:
         if response is None:
@@ -448,7 +546,7 @@ class LLMClient:
                 {
                     "index": 0,
                     "message": {"role": "assistant", "content": text},
-                    "finish_reason": "stop",
+                    "finish_reason": self.get_finish_reason(response),
                 }
             ],
             "usage": {
@@ -498,7 +596,8 @@ class LLMClient:
             "role": "assistant",
             "model": model_id,
             "content": [{"type": "text", "text": text}],
-            "stop_reason": "end_turn",
+            "stop_reason": _OPENAI_TO_ANTHROPIC_STOP.get(
+                self.get_finish_reason(response), "end_turn"),
             "stop_sequence": None,
             "usage": {
                 "input_tokens": usage["prompt_tokens"],
@@ -526,7 +625,8 @@ class LLMClient:
                         "role": "model",
                         "parts": [{"text": text}],
                     },
-                    "finishReason": "STOP",
+                    "finishReason": _OPENAI_TO_VERTEX_FINISH.get(
+                        self.get_finish_reason(response), "STOP"),
                 }
             ],
             "usageMetadata": {

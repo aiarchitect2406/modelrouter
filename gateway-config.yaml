@@ -39,75 +39,90 @@ defaults:
 
 callers:
 
-  # ── Example: internal AI app (service account) ──────────────────────────
-  - identity: search-app@YOUR_PROJECT.iam.gserviceaccount.com  # (required)
-    tenant: platform-team                                        # (required) billing group
-    display_name: "Search & Recommendations App"                 # (optional) your reference
-    enabled: true                                                # (optional) default: true
-
-    allowed_models:                                              # (optional) default from above
-      - gemini-3.6-flash
-      - claude-sonnet-5
-      - claude-opus-5
-      - grok-4.20-reasoning
-
-    rate_limit_rpm: 200                                          # (optional) default from above
-    rate_limit_tpm: 1000000
-
-    labels:                                                      # (optional) appear in every log entry
-      env: production
-      team: search
-      cost_center: CC-001
-
-  # ── Example: agentic workflow (service account) ──────────────────────────
-  - identity: agent-workflow@YOUR_PROJECT.iam.gserviceaccount.com
-    tenant: platform-team
-    display_name: "Nightly Report Agent"
+  # ── Cyber Guardian ADK agent (Vertex AI Agent Engine runtime identity) ────
+  # Agent Engine executes agent code as the AI Platform Reasoning Engine
+  # service agent: service-<PROJECT_NUMBER>@gcp-sa-aiplatform-re.iam.gserviceaccount.com
+  - identity: service-539424669613@gcp-sa-aiplatform-re.iam.gserviceaccount.com
+    tenant: dev-team
+    display_name: "Cyber Guardian Agent (Agent Engine)"
     enabled: true
 
     allowed_models:
       - gemini-3.6-flash
       - gemini-3.5-flash-lite
+      - claude-sonnet-5
+      - grok-4.20-reasoning
 
-    rate_limit_rpm: 50
-    rate_limit_tpm: 500000
-
-    labels:
-      env: production
-      team: data
-      cost_center: CC-002
-
-  # ── Example: SaaS customer app (their service account in their project) ──
-  - identity: gateway-client@customer-gcp-project.iam.gserviceaccount.com
-    tenant: customer-acme                                        # one tenant per customer
-    display_name: "Acme Corp — Production"
-    enabled: true
-
-    allowed_models:
-      - gemini-3.6-flash
+    fallback_models:            # ordered chain walked on 429/quota errors
       - claude-sonnet-5
 
     rate_limit_rpm: 100
     rate_limit_tpm: 500000
 
-    labels:
-      customer_id: acme-corp
-      env: production
-      cost_center: CUST-ACME-001  # shows up in BigQuery billing queries
+    labels:                     # appear in every chargeback log / BigQuery row
+      env: demo
+      team: soc
+      cost_center: CC-SEC-001
 
-  # ── Example: developer / internal user ───────────────────────────────────
-  - identity: alice@your-company.com
-    tenant: platform-team
-    display_name: "Alice (Platform Engineer)"
+  # ── Governance showcase caller (scripts/demo_showcase.py) ─────────────────
+  # Separate tenant + tight limits so 403 / 429 governance demos are real,
+  # and BigQuery chargeback shows clean two-tenant separation.
+  - identity: showcase-user@nithin-usbaws-aiml-solns-demos.iam.gserviceaccount.com
+    tenant: fintech-corp
+    display_name: "Showcase App (governance demo)"
     enabled: true
 
-    allowed_models:
+    allowed_models:             # claude-opus-5 deliberately absent → 403 demo
       - gemini-3.6-flash
+      - claude-sonnet-5         # lets auto-routing show real cross-provider routing
+
+    fallback_models:
       - gemini-3.5-flash-lite
 
-    rate_limit_rpm: 30
+    # Low on purpose so the rate-limit demo produces a real 429, but high enough
+    # that the earlier showcase sections fit inside one minute's budget.
+    rate_limit_rpm: 20
     rate_limit_tpm: 100000
 
     labels:
-      env: dev
-      team: platform
+      env: demo
+      team: payments
+      cost_center: CC-FIN-042
+
+  # ── Smoke-test caller (deployment verification) ───────────────────────────
+  - identity: gateway-smoke@nithin-usbaws-aiml-solns-demos.iam.gserviceaccount.com
+    tenant: smoke-test
+    display_name: "Gateway smoke test"
+    enabled: true
+
+    # Every model in the catalog — this identity's job is to verify each one
+    # actually responds (partner models need Vertex AI Model Garden enablement).
+    allowed_models:
+      - gemini-3.6-flash
+      - gemini-3.5-flash-lite
+      - claude-sonnet-5
+      - claude-opus-5
+      - grok-4.20-reasoning
+
+    # Without this the chain falls through to allowed_models in order, so the
+    # -quota-sim sentinel fails over to its own real counterpart
+    # (gemini-3.6-flash-quota-sim -> gemini-3.6-flash) — indistinguishable from
+    # a retry. Naming a different publisher makes the failover visible.
+    fallback_models:
+      - claude-sonnet-5
+
+    rate_limit_rpm: 20
+    rate_limit_tpm: 100000
+
+    labels:
+      env: smoke
+
+  # ── Example: SaaS customer app (template — replace with real values) ──────
+  # - identity: gateway-client@customer-gcp-project.iam.gserviceaccount.com
+  #   tenant: customer-acme                # one tenant per customer
+  #   display_name: "Acme Corp — Production"
+  #   allowed_models: [gemini-3.6-flash, claude-sonnet-5]
+  #   fallback_models: [gemini-3.5-flash-lite]
+  #   rate_limit_rpm: 100
+  #   rate_limit_tpm: 500000
+  #   labels: { customer_id: acme-corp, env: production, cost_center: CUST-ACME-001 }

@@ -2,9 +2,23 @@
 
 import sys
 from unittest.mock import MagicMock, patch, call
-sys.modules['redis'] = MagicMock()
 
 import pytest
+
+
+@pytest.fixture
+def stub_redis(monkeypatch):
+    """Make the 'redis' module importable/patchable without polluting the session.
+
+    Registers a MagicMock in sys.modules only when the real package is absent,
+    scoped to the test via monkeypatch (unlike a module-level assignment, which
+    would leak into every other test file in the session).
+    """
+    if "redis" not in sys.modules:
+        try:
+            import redis  # noqa: F401
+        except ImportError:
+            monkeypatch.setitem(sys.modules, "redis", MagicMock())
 
 
 # ---------------------------------------------------------------------------
@@ -79,7 +93,7 @@ def test_firestore_error_fails_open():
 # Redis backend
 # ---------------------------------------------------------------------------
 
-def test_redis_allows_request_under_limit():
+def test_redis_allows_request_under_limit(stub_redis):
     try:
         import fakeredis
     except ImportError:
@@ -95,7 +109,7 @@ def test_redis_allows_request_under_limit():
     assert result is True
 
 
-def test_redis_blocks_request_over_limit():
+def test_redis_blocks_request_over_limit(stub_redis):
     try:
         import fakeredis
     except ImportError:
@@ -123,7 +137,7 @@ def test_factory_returns_firestore_by_default(monkeypatch):
     assert isinstance(limiter, _FirestoreRateLimiter)
 
 
-def test_factory_returns_redis_when_configured(monkeypatch):
+def test_factory_returns_redis_when_configured(monkeypatch, stub_redis):
     monkeypatch.setenv("RATE_LIMITER_BACKEND", "redis")
     monkeypatch.setenv("REDIS_HOST", "localhost")
     with patch("redis.Redis"):

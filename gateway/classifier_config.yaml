@@ -81,6 +81,12 @@ few_shot_examples:
     intent: CREATIVE
   - user: "Write a product description for our enterprise data platform"
     intent: CREATIVE
+  - user: "Deobfuscate this Base64-encoded PowerShell command and write a containment script for the host"
+    intent: CODE
+  - user: "Correlate these failed logins and outbound transfers — does this indicate data exfiltration?"
+    intent: ANALYSIS
+  - user: "Is this IP address a known Tor exit node? Give a two-sentence summary for the SOC ticket"
+    intent: GENERAL
   - user: "Summarize this document in 3 bullet points"
     intent: GENERAL
   - user: "Translate the following text to French"

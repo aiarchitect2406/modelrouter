@@ -38,3 +38,14 @@ Thumbs.db
 .gemini/
 infra/terraform.tfvars
 
+# Per-deployment agent env (real gateway URL / audience); .env.example is committed
+.env
+
+
+# Terraform run artifacts (binary plans, state locks) — never commit
+infra/tfplan
+*.tfplan
+.terraform.tfstate.lock.info
+
+# Local ADK session state
+.adk/

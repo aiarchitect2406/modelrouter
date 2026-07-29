@@ -1,8 +1,8 @@
-variable "project_id"              { type = string }
-variable "region"                  { type = string }
-variable "vpc_id"                  { type = string }
-variable "subnet_id"               { type = string }
-variable "service_ext_svc_name"    {
+variable "project_id" { type = string }
+variable "region" { type = string }
+variable "vpc_id" { type = string }
+variable "subnet_id" { type = string }
+variable "service_ext_svc_name" {
   type    = string
   default = "ai-gateway-service-ext"
 }
@@ -15,10 +15,24 @@ variable "iap_oauth_client_secret" {
   default   = ""
   sensitive = true
 }
+variable "alb_scheme" {
+  type        = string
+  default     = "internal"
+  description = "internal = INTERNAL_MANAGED (VPC-only); external = EXTERNAL_MANAGED (public IP)."
+}
+variable "external_ip_address" {
+  type        = string
+  default     = ""
+  description = "Reserved regional external IP (required when alb_scheme=external)."
+}
 
-# Serverless NEG pointing at the service extension Cloud Run service.
-# In grpc mode the ALB calls it via gRPC ext_proc (Traffic Extension).
-# In http mode the ALB also serves /health directly from the same service.
+locals {
+  is_external = var.alb_scheme == "external"
+  scheme      = local.is_external ? "EXTERNAL_MANAGED" : "INTERNAL_MANAGED"
+}
+
+# Serverless NEG pointing at the gateway Cloud Run service. The ALB forwards
+# every request to it over plain HTTP; /health is served by the same service.
 resource "google_compute_region_network_endpoint_group" "service_ext_neg" {
   name                  = "ai-gateway-service-ext-neg"
   network_endpoint_type = "SERVERLESS"
@@ -33,12 +47,13 @@ resource "google_compute_region_backend_service" "service_ext_backend" {
   name                  = "ai-gateway-backend"
   region                = var.region
   protocol              = "HTTPS"
-  load_balancing_scheme = "INTERNAL_MANAGED"
+  load_balancing_scheme = local.scheme
   timeout_sec           = 30
 
   backend {
-    group          = google_compute_region_network_endpoint_group.service_ext_neg.id
-    balancing_mode = "UTILIZATION"
+    group           = google_compute_region_network_endpoint_group.service_ext_neg.id
+    balancing_mode  = "UTILIZATION"
+    capacity_scaler = 1.0
   }
 
   dynamic "iap" {
@@ -62,26 +77,36 @@ resource "google_compute_region_url_map" "gateway" {
   default_service = google_compute_region_backend_service.service_ext_backend.id
 }
 
-# HTTP proxy (internal testing — no SSL cert needed; swap to HTTPS for production)
+# HTTP proxy (no SSL cert needed; swap to HTTPS + Certificate Manager for production)
 resource "google_compute_region_target_http_proxy" "gateway" {
   name    = "ai-gateway-http-proxy"
   region  = var.region
   url_map = google_compute_region_url_map.gateway.id
 }
 
-# Forwarding rule on port 80
+# Forwarding rule on port 80.
+#
+# Internal: bound to the VPC subnet, reachable only from inside the VPC (or peered
+# networks via allow_global_access).
+#
+# External: bound to the reserved regional public IP. `network` is still required —
+# a regional external IPv4 address lives outside any VPC, but the rule must name the
+# VPC that holds the proxy-only subnet the Envoy proxies run in. `subnetwork` is only
+# needed for IPv6, and allow_global_access is not valid on an EXTERNAL_MANAGED rule.
 resource "google_compute_forwarding_rule" "gateway" {
   name                  = "ai-gateway-forwarding-rule"
   region                = var.region
-  load_balancing_scheme = "INTERNAL_MANAGED"
+  load_balancing_scheme = local.scheme
   port_range            = "80"
   target                = google_compute_region_target_http_proxy.gateway.id
   network               = var.vpc_id
-  subnetwork            = var.subnet_id
-  allow_global_access   = true
+  subnetwork            = local.is_external ? null : var.subnet_id
+  allow_global_access   = local.is_external ? null : true
+  ip_address            = local.is_external ? var.external_ip_address : null
+  network_tier          = local.is_external ? "STANDARD" : null
 }
 
-output "gateway_url"        { value = "http://${google_compute_forwarding_rule.gateway.ip_address}" }
+output "gateway_url" { value = "http://${google_compute_forwarding_rule.gateway.ip_address}" }
 output "backend_service_id" { value = google_compute_region_backend_service.service_ext_backend.id }
-output "gateway_ip"         { value = google_compute_forwarding_rule.gateway.ip_address }
+output "gateway_ip" { value = google_compute_forwarding_rule.gateway.ip_address }
 output "forwarding_rule_id" { value = google_compute_forwarding_rule.gateway.id }

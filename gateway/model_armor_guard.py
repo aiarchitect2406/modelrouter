@@ -9,7 +9,7 @@ Filters applied (configured in Terraform modules/model-armor/):
   - Prompt injection / jailbreak detection
   - Malicious URI detection
 
-Usage in service_callout.py:
+Usage in server.py:
     armor = ModelArmorGuard.from_env()  # None if disabled
     if armor:
         safe, reason = armor.check_prompt(prompt)

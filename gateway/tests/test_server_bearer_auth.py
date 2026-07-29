@@ -32,7 +32,7 @@ def mock_gateway_server():
     mock_limiter.check.return_value = True
     mock_armor.check_prompt.return_value = (True, [])
     mock_armor.check_response.return_value = (True, [])
-    mock_classifier.classify.return_value = ("EXPLICIT", "gemini-2.5-flash")
+    mock_classifier.classify.return_value = ("EXPLICIT", "gemini-3.6-flash")
     mock_llm.get_response_text.return_value = "Mock LLM output text"
     mock_llm.get_response_usage.return_value = {"prompt_tokens": 10, "completion_tokens": 20}
     mock_llm.to_openai_format.return_value = json.dumps({
@@ -92,7 +92,7 @@ def test_bearer_token_authenticated_success(mock_gateway_server):
         "identity": identity,
         "tenant_id": "my-project",
         "enabled": True,
-        "allowed_models": ["gemini-2.5-flash"],
+        "allowed_models": ["gemini-3.6-flash"],
         "rate_limit_rpm": 100,
         "rate_limit_tpm": 100000,
     }
@@ -102,7 +102,7 @@ def test_bearer_token_authenticated_success(mock_gateway_server):
         "Content-Type": "application/json",
     }
     payload = {
-        "model": "gemini-2.5-flash",
+        "model": "gemini-3.6-flash",
         "messages": [{"role": "user", "content": "Explain AI in 5 words."}],
     }
 
@@ -174,7 +174,7 @@ def test_bearer_token_unsupported_model_blocked(mock_gateway_server):
         "identity": identity,
         "tenant_id": "example",
         "enabled": True,
-        "allowed_models": ["gemini-2.5-flash"],
+        "allowed_models": ["gemini-3.6-flash"],
     }
 
     headers = {
@@ -202,7 +202,7 @@ def test_different_payload_formats_routing(mock_gateway_server):
         "identity": identity,
         "tenant_id": "example",
         "enabled": True,
-        "allowed_models": ["gemini-2.5-flash", "gemini-2.5-pro"],
+        "allowed_models": ["gemini-3.6-flash", "claude-sonnet-5"],
     }
 
     headers = {
@@ -221,7 +221,7 @@ def test_different_payload_formats_routing(mock_gateway_server):
     assert resp.json()["content"][0]["text"] == "Mock Anthropic response"
 
     # 2. Vertex AI publish generateContent endpoint
-    vertex_url = f"{base_url}/v1/projects/my-gcp-proj/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent"
+    vertex_url = f"{base_url}/v1/projects/my-gcp-proj/locations/us-central1/publishers/google/models/gemini-3.6-flash:generateContent"
     vertex_payload = {
         "contents": [{"role": "user", "parts": [{"text": "Hello Vertex"}]}]
     }

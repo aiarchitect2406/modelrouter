@@ -46,6 +46,8 @@ resource "google_project_service" "apis" {
     "cloudfunctions.googleapis.com",
     "cloudbuild.googleapis.com",
     "secretmanager.googleapis.com",
+    "aiplatform.googleapis.com",
+    "storage.googleapis.com",
   ])
   service            = each.value
   disable_on_destroy = false
@@ -68,6 +70,86 @@ locals {
   vpc_id    = var.create_vpc ? module.vpc[0].vpc_id : var.vpc_id
   subnet_id = var.create_vpc ? module.vpc[0].subnet_id : var.subnet_id
   connector = var.create_vpc ? module.vpc[0].connector_id : ""
+
+  external_alb = var.create_alb && var.alb_scheme == "external"
+}
+
+# ── Static public IP for the external ALB ───────────────────────────────────────
+# Reserved so the gateway URL — and therefore the OIDC token audience callers must
+# mint against (BEARER_AUDIENCE) — stays stable across applies.
+resource "google_compute_address" "gateway_external" {
+  count        = local.external_alb ? 1 : 0
+  name         = "ai-gateway-external-ip"
+  region       = var.region
+  address_type = "EXTERNAL"
+  network_tier = "STANDARD"
+
+  depends_on = [google_project_service.apis]
+}
+
+locals {
+  # Audience that callers must use when minting their OIDC ID token, and that the
+  # gateway verifies tokens against. Empty (audience check skipped) for internal
+  # ALB / dev deployments where the URL isn't known ahead of time.
+  gateway_audience = local.external_alb ? "http://${google_compute_address.gateway_external[0].address}" : ""
+}
+
+# ── Demo caller service accounts ───────────────────────────────────────────────
+# Identities used by the demo/verification tooling. Their gateway policy (allowed
+# models, rate limits, chargeback labels) lives in gateway-config.yaml → Firestore;
+# these are just the IAM principals that mint the OIDC tokens.
+#
+#   showcase-user       — scripts/demo_showcase.py; tenant fintech-corp, rpm 5
+#   gateway-smoke       — post-deploy smoke test; tenant smoke-test
+#   unregistered-caller — deliberately NOT in gateway-config.yaml, so it passes
+#                         Cloud Run's invoker check and is then rejected 403 by the
+#                         gateway itself. Demonstrates that authentication and
+#                         authorization are separate layers.
+locals {
+  demo_caller_ids = var.create_demo_callers ? [
+    "showcase-user",
+    "gateway-smoke",
+    "unregistered-caller",
+  ] : []
+
+  # Derived statically rather than read back from the resource, so downstream
+  # for_each keys are known at plan time.
+  demo_caller_emails = [
+    for id in local.demo_caller_ids : "${id}@${var.project_id}.iam.gserviceaccount.com"
+  ]
+}
+
+resource "google_service_account" "demo_callers" {
+  for_each = toset(local.demo_caller_ids)
+
+  account_id   = each.value
+  display_name = "Model Router demo caller — ${each.value}"
+
+  depends_on = [google_project_service.apis]
+}
+
+# Let the operator running the demo mint ID tokens as these accounts
+# (gcloud ... --impersonate-service-account / IDTokenCredentials).
+resource "google_service_account_iam_member" "demo_caller_impersonation" {
+  for_each = var.demo_operator_principal != "" ? google_service_account.demo_callers : {}
+
+  service_account_id = each.value.name
+  role               = "roles/iam.serviceAccountTokenCreator"
+  member             = var.demo_operator_principal
+}
+
+locals {
+  # Vertex AI Agent Engine executes agent code as the Reasoning Engine service agent.
+  agent_engine_sa = "serviceAccount:service-${var.project_number}@gcp-sa-aiplatform-re.iam.gserviceaccount.com"
+
+  # Principals allowed to invoke Cloud Run. The serverless NEG does not authenticate
+  # on the caller's behalf, so Cloud Run checks the caller's own token against this
+  # list — allUsers is blocked by org policy in most enterprise orgs.
+  gateway_invokers = local.external_alb ? concat(
+    var.project_number != "" ? [local.agent_engine_sa] : [],
+    [for email in local.demo_caller_emails : "serviceAccount:${email}"],
+    var.extra_gateway_invokers,
+  ) : []
 }
 
 # ── Artifact Registry ────────────────────────────────────────────────────────────
@@ -113,19 +195,34 @@ module "service_ext_run" {
   connector_id = local.connector
   ingress      = var.direct_http_mode ? "all" : "internal-and-cloud-load-balancing"
 
+  # A serverless NEG forwards the caller's request without minting its own Cloud Run
+  # credential, so Cloud Run validates the caller's own token. That token is minted
+  # for the ALB URL, so the ALB URL is registered as a custom audience and the caller
+  # principals are granted run.invoker explicitly. Cloud Run then forwards the same
+  # Authorization header to the container, where the gateway verifies it again
+  # against BEARER_AUDIENCE and looks the identity up in Firestore.
+  custom_audiences = local.gateway_audience != "" ? [local.gateway_audience] : []
+  invoker_members  = local.gateway_invokers
+
   env_vars = merge(
     {
-      VERTEX_PROJECT              = var.project_id
-      VERTEX_REGION               = var.region
-      RATE_LIMITER_BACKEND        = var.enable_redis ? "redis" : "firestore"
-      DEFAULT_RPM                 = tostring(var.default_rate_limit_rpm)
-      DEFAULT_TPM                 = tostring(var.default_rate_limit_tpm)
-      CLASSIFIER_CONFIG_GCS_URI   = var.classifier_config_gcs_uri
-      FIRESTORE_DATABASE          = "(default)"
-      ENABLE_MODEL_ARMOR          = tostring(var.enable_model_armor)
-      MODEL_ARMOR_TEMPLATE_ID     = var.model_armor_template_id
-      IDENTITY_AUTO_PROVISION     = tostring(var.identity_auto_provision)
-      SKIP_IAP_VERIFICATION       = tostring(var.skip_iap_verification)
+      VERTEX_PROJECT            = var.project_id
+      VERTEX_REGION             = var.region
+      RATE_LIMITER_BACKEND      = var.enable_redis ? "redis" : "firestore"
+      DEFAULT_RPM               = tostring(var.default_rate_limit_rpm)
+      DEFAULT_TPM               = tostring(var.default_rate_limit_tpm)
+      CLASSIFIER_CONFIG_GCS_URI = var.classifier_config_gcs_uri
+      FIRESTORE_DATABASE        = "(default)"
+      ENABLE_MODEL_ARMOR        = tostring(var.enable_model_armor)
+      MODEL_ARMOR_TEMPLATE_ID   = var.model_armor_template_id
+      IDENTITY_AUTO_PROVISION   = tostring(var.identity_auto_provision)
+      SKIP_IAP_VERIFICATION     = tostring(var.skip_iap_verification)
+      # Audience the gateway requires in caller OIDC ID tokens. Empty = accept any
+      # audience (internal ALB / dev, where the URL isn't known ahead of time).
+      BEARER_AUDIENCE = local.gateway_audience
+      # Off by default: a cache hit skips the model call, so rehearsed demo prompts
+      # would return instantly and log a zero-token chargeback row.
+      ENABLE_SEMANTIC_CACHE = "false"
     },
     var.enable_redis ? {
       REDIS_HOST = module.memorystore[0].redis_host
@@ -133,12 +230,13 @@ module "service_ext_run" {
     } : {}
   )
 
-  depends_on = [google_project_service.apis, module.firestore]
+  depends_on = [google_project_service.apis, module.firestore, google_service_account.demo_callers]
 }
 
-# ── Internal Application Load Balancer with IAP ────────────────────────────────
-# Optional: set create_alb=false to attach the Service Extension to an existing
-# ALB you manage outside this Terraform. Provide existing_backend_service_id and
+# ── Application Load Balancer ──────────────────────────────────────────────────
+# alb_scheme picks internal (private VIP) or external (public IP) — see variables.tf.
+# Optional: set create_alb=false to attach the gateway to an existing ALB you manage
+# outside this Terraform. Provide existing_backend_service_id and
 # existing_forwarding_rule_id in that case.
 # IAP is enabled when iap_oauth_client_id is non-empty (recommended for production).
 module "load_balancer" {
@@ -152,6 +250,8 @@ module "load_balancer" {
   service_ext_svc_name    = "ai-gateway-service-ext"
   iap_oauth_client_id     = var.iap_oauth_client_id
   iap_oauth_client_secret = var.iap_oauth_client_secret
+  alb_scheme              = var.alb_scheme
+  external_ip_address     = local.external_alb ? google_compute_address.gateway_external[0].address : ""
 
   depends_on = [module.service_ext_run, module.vpc]
 }
@@ -187,6 +287,15 @@ resource "google_bigquery_dataset" "gateway_usage" {
   description = "AI Gateway usage and chargeback events — queryable by cost_center, team, model, etc."
 }
 
+# Reference schema for chargeback events.
+#
+# NOTE: the log sink below does NOT write here. A BigQuery log sink always creates
+# its own table named after the log ("ai-gateway-chargeback" → ai_gateway_chargeback)
+# with the raw Cloud Logging shape (timestamp + jsonPayload.*), so this table stays
+# empty. It documents the event contract and is the target you'd load into from a
+# custom ETL. To query real traffic, use ai_gateway.ai_gateway_chargeback, or the
+# usage_events_view created post-deploy (see user-guide.md) which flattens
+# jsonPayload.* into these column names for scripts/query_usage.py.
 resource "google_bigquery_table" "usage_events" {
   dataset_id          = google_bigquery_dataset.gateway_usage.dataset_id
   table_id            = "usage_events"
@@ -214,26 +323,55 @@ resource "google_logging_project_sink" "chargeback_to_bq" {
   destination = "bigquery.googleapis.com/projects/${var.project_id}/datasets/${google_bigquery_dataset.gateway_usage.dataset_id}"
   filter      = "logName=\"projects/${var.project_id}/logs/ai-gateway-chargeback\""
 
+  # Give the sink its own service identity so we can grant it write access to the
+  # dataset below. Without this the sink falls back to the shared logging writer,
+  # which has no dataset permission — export then fails silently and the table
+  # never appears in BigQuery.
+  unique_writer_identity = true
+
   bigquery_options {
     use_partitioned_tables = true
   }
 }
 
-# ── Admin API (Cloud Function 2nd gen) ────────────────────────────────────────
-# Generates a random API key once and stores it in Secret Manager.
-# The function handles all CRUD for the Firestore identity registry.
-resource "random_password" "admin_api_key" {
-  length  = 40
-  special = false
+resource "google_bigquery_dataset_iam_member" "sink_writer" {
+  dataset_id = google_bigquery_dataset.gateway_usage.dataset_id
+  role       = "roles/bigquery.dataEditor"
+  member     = google_logging_project_sink.chargeback_to_bq.writer_identity
 }
 
-module "admin_api" {
-  source        = "./modules/admin-api"
-  project_id    = var.project_id
-  region        = var.region
-  admin_api_key = random_password.admin_api_key.result
+# Flattens the sink table's jsonPayload.* into the column names that
+# scripts/query_usage.py expects, so the same queries work against real traffic.
+#
+# The view is created eagerly but the sink table it reads only appears after the
+# first chargeback log entry, so a query before any traffic returns "not found"
+# rather than an empty result. Send one request through the gateway first.
+resource "google_bigquery_table" "usage_events_view" {
+  dataset_id          = google_bigquery_dataset.gateway_usage.dataset_id
+  table_id            = "usage_events_view"
+  deletion_protection = false
 
-  depends_on = [google_project_service.apis, module.firestore]
+  view {
+    use_legacy_sql = false
+    query          = <<-EOF
+      SELECT
+        timestamp,
+        jsonPayload.tenant_id                        AS tenant_id,
+        jsonPayload.identity                         AS identity,
+        jsonPayload.model                            AS model,
+        jsonPayload.intent                           AS intent,
+        CAST(jsonPayload.input_tokens  AS INT64)     AS input_tokens,
+        CAST(jsonPayload.output_tokens AS INT64)     AS output_tokens,
+        CAST(jsonPayload.total_tokens  AS INT64)     AS total_tokens,
+        jsonPayload.request_id                       AS request_id,
+        jsonPayload.env                              AS env,
+        jsonPayload.cost_center                      AS cost_center,
+        jsonPayload.team                             AS team
+      FROM `${var.project_id}.${google_bigquery_dataset.gateway_usage.dataset_id}.ai_gateway_chargeback`
+    EOF
+  }
+
+  depends_on = [google_logging_project_sink.chargeback_to_bq]
 }
 
 # ── Sync gateway-config.yaml → Firestore identity registry ───────────────────
@@ -266,13 +404,13 @@ resource "google_logging_metric" "request_count" {
       description = "Tenant identifier"
     }
     labels {
-      key        = "model"
-      value_type = "STRING"
+      key         = "model"
+      value_type  = "STRING"
       description = "LLM model used"
     }
     labels {
-      key        = "intent"
-      value_type = "STRING"
+      key         = "intent"
+      value_type  = "STRING"
       description = "Classified intent"
     }
   }

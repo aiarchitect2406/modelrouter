@@ -1,5 +1,5 @@
 variable "project_id" { type = string }
-variable "region"     { type = string }
+variable "region" { type = string }
 
 resource "google_firestore_database" "default" {
   project     = var.project_id
@@ -48,13 +48,19 @@ resource "google_firestore_index" "rate_counters" {
 
 # Vector index for semantic cache — enables Firestore vector search on cached embeddings.
 # text-embedding-004 produces 768-dimensional vectors.
+# A vector index needs at least two field entries: the __name__ ordering field
+# followed by the vector field (the vector field must come last).
 resource "google_firestore_index" "semantic_cache_vector" {
   project    = var.project_id
   database   = google_firestore_database.default.name
   collection = "semantic_cache"
 
   fields {
-    field_path  = "embedding"
+    field_path = "__name__"
+    order      = "ASCENDING"
+  }
+  fields {
+    field_path = "embedding"
     vector_config {
       dimension = 768
       flat {}

@@ -6,6 +6,17 @@ project_id            = "my-gcp-project"
 region                = "us-central1"
 service_ext_image     = "us-central1-docker.pkg.dev/my-gcp-project/ai-gateway/service-extension:latest"
 
+# ── Load balancer scheme ──────────────────────────────────────────────────────
+# internal (default): private VIP, reachable only from inside the VPC or a peered
+#                     network. Pair with IAP for enterprise SSO.
+# external:           reserved public IP. Use when callers live outside the VPC —
+#                     e.g. Vertex AI Agent Engine, which has public egress but no
+#                     VPC route to a private VIP. Callers must present a Google
+#                     OIDC ID token whose audience is the gateway URL, so keep
+#                     skip_iap_verification = false.
+create_alb = true
+alb_scheme = "internal"
+
 # ── IAP (Identity-Aware Proxy) ────────────────────────────────────────────────
 # IAP authenticates all callers at the internal ALB.
 # Works for:

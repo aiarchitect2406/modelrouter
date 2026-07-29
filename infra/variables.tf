@@ -51,6 +51,26 @@ variable "create_alb" {
   description = "Create the Internal Application Load Balancer. Set false to reuse an existing ALB — provide existing_backend_service_id and existing_forwarding_rule_id."
 }
 
+variable "alb_scheme" {
+  type        = string
+  default     = "internal"
+  description = <<-EOT
+    ALB load balancing scheme (used when create_alb=true).
+      internal — INTERNAL_MANAGED. Private 10.x VIP, reachable only from inside the
+                 VPC or a peered network. Front with IAP for enterprise SSO.
+      external — EXTERNAL_MANAGED. Reserved public IP. Required when callers live
+                 outside the VPC (e.g. Vertex AI Agent Engine, which has public
+                 egress but no VPC route to an internal VIP). Callers must present
+                 a Google OIDC ID token whose audience is the gateway URL; set
+                 skip_iap_verification=false so the gateway enforces it.
+  EOT
+
+  validation {
+    condition     = contains(["internal", "external"], var.alb_scheme)
+    error_message = "alb_scheme must be either \"internal\" or \"external\"."
+  }
+}
+
 variable "existing_backend_service_id" {
   type        = string
   default     = ""
@@ -108,7 +128,7 @@ variable "region" {
 # ── Container images ───────────────────────────────────────────────────────────
 variable "service_ext_image" {
   type        = string
-  description = "Docker image for the Service Extension Cloud Run service (serves both ext_proc gRPC and GET /health)"
+  description = "Docker image for the gateway Cloud Run service (serves the HTTP API and GET /health)"
 }
 
 # ── Gateway configuration ──────────────────────────────────────────────────────
@@ -151,5 +171,41 @@ variable "skip_iap_verification" {
 variable "direct_http_mode" {
   type        = bool
   default     = false
-  description = "Dev/test only: run service extension as plain HTTP server (GATEWAY_MODE=http) with public ingress, bypassing the ALB/ext_proc layer. NEVER use in production."
+  description = "Dev/test only: give Cloud Run public ingress and call it directly, bypassing the ALB. NEVER use in production."
+}
+
+# ── Caller access to Cloud Run (external ALB) ──────────────────────────────────
+# An external ALB's serverless NEG does not authenticate to Cloud Run on the
+# caller's behalf, so Cloud Run validates the caller's own OIDC token. Because
+# constraints/iam.allowedPolicyMemberDomains blocks allUsers in most enterprise
+# orgs, invoker access is granted to named principals instead.
+
+variable "project_number" {
+  type        = string
+  default     = ""
+  description = <<-EOT
+    Numeric GCP project number. Used to derive the Vertex AI Agent Engine runtime
+    identity (service-<PROJECT_NUMBER>@gcp-sa-aiplatform-re.iam.gserviceaccount.com)
+    and grant it roles/run.invoker on the gateway. Leave empty if no Agent Engine
+    caller. Find it with:
+      gcloud projects describe PROJECT_ID --format='value(projectNumber)'
+  EOT
+}
+
+variable "create_demo_callers" {
+  type        = bool
+  default     = false
+  description = "Create the showcase-user / gateway-smoke / unregistered-caller service accounts used by the demo and verification tooling."
+}
+
+variable "demo_operator_principal" {
+  type        = string
+  default     = ""
+  description = "Principal granted roles/iam.serviceAccountTokenCreator on the demo caller service accounts, so it can mint ID tokens as them. Format: \"user:you@example.com\" or \"serviceAccount:ci@project.iam.gserviceaccount.com\". Empty = no impersonation grant."
+}
+
+variable "extra_gateway_invokers" {
+  type        = list(string)
+  default     = []
+  description = "Additional IAM principals granted roles/run.invoker on the gateway Cloud Run service, e.g. [\"serviceAccount:app@customer-project.iam.gserviceaccount.com\"]."
 }

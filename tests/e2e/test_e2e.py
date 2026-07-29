@@ -125,8 +125,8 @@ def test_rate_limit_enforced(gateway_url, valid_headers, http):
 # Routing and model selection
 # ---------------------------------------------------------------------------
 
-def test_code_prompt_routed_to_pro_model(gateway_url, valid_headers, http):
-    """A coding prompt should be routed to the Pro model (gemini-2.5-pro)."""
+def test_code_prompt_routed_to_code_model(gateway_url, valid_headers, http):
+    """A coding prompt should be routed to the CODE-intent model (claude-sonnet-5)."""
     resp = http.post(
         f"{gateway_url}{CHAT_ENDPOINT}",
         json={"messages": [{"role": "user",
@@ -136,7 +136,7 @@ def test_code_prompt_routed_to_pro_model(gateway_url, valid_headers, http):
     )
     assert resp.status_code == 200
     data = resp.json()
-    assert data.get("model") in ("gemini-2.5-pro",), f"Unexpected model: {data.get('model')}"
+    assert data.get("model") in ("claude-sonnet-5",), f"Unexpected model: {data.get('model')}"
 
 
 def test_general_prompt_routed_to_flash_model(gateway_url, valid_headers, http):
@@ -149,7 +149,7 @@ def test_general_prompt_routed_to_flash_model(gateway_url, valid_headers, http):
     )
     assert resp.status_code == 200
     data = resp.json()
-    assert data.get("model") in ("gemini-2.5-flash",)
+    assert data.get("model") in ("gemini-3.6-flash",)
 
 
 def test_explicit_model_override(gateway_url, valid_headers, http):
@@ -157,7 +157,7 @@ def test_explicit_model_override(gateway_url, valid_headers, http):
     resp = http.post(
         f"{gateway_url}{CHAT_ENDPOINT}",
         json={
-            "model": "gemini-2.5-flash",
+            "model": "gemini-3.6-flash",
             "messages": [{"role": "user", "content": "Write a sorting algorithm"}],
         },
         headers=valid_headers,
@@ -165,7 +165,7 @@ def test_explicit_model_override(gateway_url, valid_headers, http):
     )
     assert resp.status_code == 200
     data = resp.json()
-    assert data.get("model") == "gemini-2.5-flash"
+    assert data.get("model") == "gemini-3.6-flash"
 
 
 # ---------------------------------------------------------------------------

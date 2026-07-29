@@ -1,7 +1,7 @@
 #!/bin/bash
-# Build and push AI Gateway Docker image to Artifact Registry.
-# The service extension is the only image — it handles both the ALB
-# health check (GET /health) and the gRPC ext_proc callout.
+# Build and push the AI Gateway Docker image to Artifact Registry.
+# gateway/ is the only image — it serves the HTTP API and the ALB
+# health check (GET /health) from the same Cloud Run service.
 #
 # Usage:
 #   ./scripts/build_and_push.sh <PROJECT_ID> [REGION]

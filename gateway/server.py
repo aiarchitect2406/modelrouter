@@ -1,15 +1,15 @@
-"""Direct HTTP gateway — for testing and dev without the ALB/ext_proc layer.
+"""AI Gateway HTTP server — the single entrypoint behind the ALB (or run directly).
 
-This module runs a plain HTTP server that accepts the same three wire formats
-as the full gateway (OpenAI, Anthropic, Vertex AI) and processes them through
-the same business logic: identity lookup, rate limiting, classification, and
-LLM calls.
+Accepts three wire formats (OpenAI, Anthropic, Vertex AI) and processes them
+through the full gateway pipeline: identity lookup, rate limiting, intent
+classification, LLM call with 429 fallback chain, and chargeback logging.
 
-Callers send x-goog-iap-jwt-assertion with the IAP identity (or a plain email
-when SKIP_IAP_VERIFICATION=true — useful for local and e2e tests).
+Auth (checked in order): OIDC Bearer token (Authorization header, audience =
+BEARER_AUDIENCE), IAP JWT (x-goog-iap-jwt-assertion), or a plain email in
+x-test-identity when SKIP_IAP_VERIFICATION=true (dev/e2e only).
 
 Usage:
-    python3 http_gateway.py          # port 8080 (or $PORT)
+    python3 server.py                # port 8080 (or $PORT)
 
 Endpoints:
     GET  /health                     → 200 {"status":"ok"}
@@ -30,7 +30,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from identity_registry import IdentityRegistry, verify_iap_jwt, verify_bearer_token
 from rate_limiter import RateLimiter
 from classifier import Classifier
-from llm_client import LLMClient, parse_anthropic_request, parse_vertex_request, is_quota_error, is_pt_quota_error
+from llm_client import (LLMClient, parse_anthropic_request, parse_vertex_request,
+                        is_quota_error, is_pt_quota_error, DEFAULT_MAX_TOKENS)
 from model_armor_guard import ModelArmorGuard
 from chargeback import ChargebackLogger
 from semantic_cache import SemanticCache
@@ -60,7 +61,7 @@ PROJECT = os.environ.get("VERTEX_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJE
 REGION = os.environ.get("VERTEX_REGION", "us-central1")
 
 # ---------------------------------------------------------------------------
-# Singletons (shared with ext_proc server if both run in same process)
+# Singletons (module-level, shared across all request handlers)
 # ---------------------------------------------------------------------------
 
 _registry: IdentityRegistry = None
@@ -252,7 +253,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         else:
             messages = payload.get("messages", [])
             requested_model = payload.get("model")
-            max_tokens = payload.get("max_tokens", 2048)
+            max_tokens = payload.get("max_tokens", DEFAULT_MAX_TOKENS)
 
         if requested_model and requested_model.lower() in ("auto", "default", ""):
             requested_model = None
@@ -265,7 +266,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
         # --- Model permission check ---
         allowed_models = idd.get("allowed_models", [])
-        if requested_model and requested_model != "gemini-3.6-flash-quota-sim" and allowed_models and requested_model not in allowed_models:
+        # Models ending in "-quota-sim" are demo sentinels that simulate a 429
+        # (see llm_client._raise_if_quota_sim) — exempt from the allow-list so
+        # fallback demos work without provisioning the fake model per identity.
+        if requested_model and not requested_model.endswith("-quota-sim") and allowed_models and requested_model not in allowed_models:
             status, body = _json_error(403, f"Model '{requested_model}' is not in your allowed models list: {allowed_models}")
             self.send_response_body(status, body)
             return

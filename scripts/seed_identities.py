@@ -332,7 +332,7 @@ def build_parser():
                    help=f"Comma-separated allowed model IDs (default: {DEFAULT_MODELS})")
     p.add_argument("--fallback-models", default="",
                    help="Comma-separated ordered fallback model IDs tried on quota/429 errors "
-                        "(e.g. 'gemini-3-flash-preview,gemini-2.5-flash')")
+                        "(e.g. 'gemini-3.6-flash,claude-sonnet-5')")
     p.add_argument("--rpm", type=int, default=20, help="Requests per minute (default: 20)")
     p.add_argument("--tpm", type=int, default=100_000, help="Tokens per minute (default: 100000)")
     p.add_argument("--labels", default="{}", help='JSON labels e.g. \'{"env":"prod"}\'')

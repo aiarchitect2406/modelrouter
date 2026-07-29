@@ -7,7 +7,7 @@ HEADERS = {
     "x-test-identity": "demo-user@avaya.com"
 }
 
-# Request 1: Coding (Intent: CODE -> gemini-2.5-pro)
+# Request 1: Coding (Intent: CODE -> claude-sonnet-5)
 data_code = {
     "messages": [{"role": "user", "content": "Write a Python function to find prime numbers."}],
     "model": None
@@ -20,7 +20,7 @@ try:
 except Exception as e:
     print(f"Error: {e}\n")
 
-# Request 2: General (Intent: GENERAL -> gemini-2.5-flash)
+# Request 2: General (Intent: GENERAL -> gemini-3.6-flash)
 data_gen = {
     "messages": [{"role": "user", "content": "Summarize the weather in Seattle."}],
     "model": None
