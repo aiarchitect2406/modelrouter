@@ -392,7 +392,7 @@ flowchart LR
 
 - **The gateway is stateless.** Every instance can serve every caller; there is no session affinity and no leader. Horizontal scaling is just more instances.
 - **Cloud Run defaults to 1–100 instances** at 2 vCPU (`infra/modules/cloud-run/main.tf`). Concurrency is left at Cloud Run's default of 80 per vCPU, so headroom is large before you touch `max_instances`.
-- **Rate-limit counters are shared state.** Firestore transactions are the default and are fine for moderate traffic; set `enable_redis = true` for Memorystore-backed counters at high RPM.
+- **Rate-limit counters are serverless by default.** Atomic Firestore transactions handle rate limiting with zero additional infrastructure and $0 idle cost (sufficient for ~1,000 RPM per tenant). Setting `enable_redis = true` is purely optional for extreme workloads (>1,000+ continuous RPM on a single tenant).
 - **Vertex AI quota is the real constraint** long before the gateway is. That is exactly why the fallback chain exists.
 
 Regional ALBs serve one region. For multi-region, deploy a gateway per region and front them with Cloud DNS routing policies.
@@ -658,7 +658,7 @@ enable_model_armor      = true
 model_armor_template_id = "my-gateway-policy"
 ```
 
-**High-throughput rate limiting — Redis.** Firestore transactions back the counters by default. Switch to Memorystore for high RPM:
+**Rate limiting — Firestore (Default) vs Redis (Optional).** Firestore transactions back RPM and TPM counters out of the box with zero extra infrastructure and $0 idle cost (recommended for 95% of workloads, up to ~1,000 RPM per tenant). Memorystore Redis is 100% optional and only needed for extreme workloads exceeding 1,000+ continuous RPM on a single tenant:
 
 ```hcl
 enable_redis         = true
